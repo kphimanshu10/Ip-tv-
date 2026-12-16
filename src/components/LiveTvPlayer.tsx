@@ -248,6 +248,7 @@ export const LiveTvPlayer: React.FC<LiveTvPlayerProps> = ({
         lowLatencyMode: true,
         backBufferLength: 30,
         maxBufferLength: 20,
+        abrEwmaDefaultEstimate: 8000000,
         manifestLoadingTimeOut: 12000,
         fragLoadingTimeOut: 15000,
       });
@@ -257,7 +258,20 @@ export const LiveTvPlayer: React.FC<LiveTvPlayerProps> = ({
       hls.attachMedia(video);
 
       hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
-        const level = data.levels?.[hls.currentLevel >= 0 ? hls.currentLevel : 0];
+        let bestIdx = 0;
+        if (data.levels && data.levels.length > 1) {
+          let bestScore = -1;
+          data.levels.forEach((lvl, idx) => {
+            const score = (lvl.height || 0) * 100000 + (lvl.bitrate || 0);
+            if (score > bestScore) {
+              bestScore = score;
+              bestIdx = idx;
+            }
+          });
+          hls.currentLevel = bestIdx;
+          hls.nextLevel = bestIdx;
+        }
+        const level = data.levels?.[bestIdx] || data.levels?.[0];
         const codecs = level?.codecSet || '';
         const [vCodec, aCodec] = codecs.split(',').map((s) => s.trim());
         emitDiag({

@@ -99,8 +99,26 @@ class ChannelsProvider with ChangeNotifier {
       if (m != null && m.group(1)!.isNotEmpty) hinTvgIds.add(m.group(1)!);
     }
 
-    final grouped = <String, List<String>>{};
+    final grouped = <String, List<MapEntry<int, String>>>{};
     final meta = <String, Map<String, String>>{};
+
+    int qualityScore(String rawName, String? tvgId) {
+      final lower = '$rawName ${tvgId ?? ''}'.toLowerCase();
+      if (lower.contains('2160') || lower.contains('4k')) return 2160;
+      if (lower.contains('1080') || lower.contains('@hd')) return 1080;
+      if (lower.contains('720')) return 720;
+      if (lower.contains('576')) return 576;
+      if (lower.contains('480')) return 480;
+      if (lower.contains('360')) return 360;
+      return 500;
+    }
+
+    String cleanBaseName(String rawName) {
+      return rawName
+          .replaceAll(RegExp(r'\s*\((?:2160p|1080p|720p|576p|540p|480p|360p|240p|4K|HD|SD)\)', caseSensitive: false), '')
+          .replaceAll(RegExp(r'\s+\b(?:HD|SD|4K HDR|4K)\b$', caseSensitive: false), '')
+          .trim();
+    }
 
     for (var i = 2; i < responses.length; i++) {
       final lines = responses[i].body.split('\n');
@@ -121,18 +139,21 @@ class ChannelsProvider with ChangeNotifier {
           tvgLang =
               RegExp(r'tvg-language="([^"]*)"').firstMatch(line)?.group(1) ?? '';
         } else if (line.isNotEmpty && !line.startsWith('#') && name != null) {
-          final key = (tvgId != null && tvgId.isNotEmpty) ? tvgId : name;
+          final baseId = (tvgId != null && tvgId.isNotEmpty)
+              ? tvgId.split('@').first.toLowerCase()
+              : cleanBaseName(name).toLowerCase();
           final langs = feedLangs[tvgId ?? ''] ?? [];
           final isHin = langs.contains('hin') ||
               (tvgLang ?? '').toLowerCase().contains('hin') ||
               hinTvgIds.contains(tvgId ?? '');
 
           if (isHin) {
-            grouped.putIfAbsent(key, () => []).add(line);
+            final score = qualityScore(name, tvgId);
+            grouped.putIfAbsent(baseId, () => []).add(MapEntry(score, line));
             meta.putIfAbsent(
-              key,
+              baseId,
               () => {
-                'name': name!,
+                'name': cleanBaseName(name),
                 'tvgId': tvgId ?? '',
                 'logo': logoUrl ?? '',
                 'group': groupTitle ?? '',
@@ -153,6 +174,16 @@ class ChannelsProvider with ChangeNotifier {
       final baseId = info['tvgId']!.split('@').first;
       final cats = channelCats[baseId] ?? [];
       final cat = _mapCategory(cats, info['group'] ?? '', info['name'] ?? '');
+      final sortedStreams = List<MapEntry<int, String>>.from(entry.value)
+        ..sort((a, b) => b.key.compareTo(a.key));
+      final maxScore = sortedStreams.first.key;
+      final cutoff = maxScore >= 720 ? 720 : maxScore;
+      final highQualityUrls = sortedStreams
+          .where((e) => e.key >= cutoff)
+          .map((e) => e.value)
+          .toSet()
+          .toList();
+
       int num = customNumbers[entry.key] ?? counters[cat] ?? 701;
       while (usedNums.contains(num)) {
         num++;
@@ -170,8 +201,8 @@ class ChannelsProvider with ChangeNotifier {
           logoUrl: info['logo']!.isNotEmpty
               ? info['logo']!
               : 'assets/images/tv-icon.png',
-          streamUrl: entry.value.first,
-          alternateStreams: entry.value,
+          streamUrl: highQualityUrls.first,
+          alternateStreams: highQualityUrls,
           category: cat,
           isFavourite: favouriteIds.contains(entry.key),
           isLocked: lockedIds.contains(entry.key),

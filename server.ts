@@ -148,10 +148,37 @@ function parseExtInfAttributes(line: string): {
 
 function cleanChannelDisplayName(rawName: string): string {
   return rawName
-    .replace(/\s*\((?:1080p|720p|576p|540p|480p|360p|240p|4K)\)/gi, '')
+    .replace(/\s*\((?:2160p|1080p|720p|576p|540p|480p|360p|240p|4K|UHD|HD|SD)\)/gi, '')
     .replace(/\s*\[(?:Geo-blocked|Not 24\/7)\]/gi, '')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function normalizeChannelIdentityName(name: string): string {
+  return cleanChannelDisplayName(name)
+    .toLowerCase()
+    .replace(/\b(4k|uhd|hdr|fhd|hd|sd)\b/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseQualityScore(
+  rawName: string,
+  feedFormat?: string | null,
+  tvgId?: string
+): { score: number; label: string } {
+  const combined = `${rawName} ${feedFormat || ''} ${tvgId || ''}`.toLowerCase();
+  if (/2160|4k|uhd/.test(combined)) return { score: 2160, label: '4K' };
+  if (/1080/.test(combined)) return { score: 1080, label: '1080p' };
+  if (/720/.test(combined)) return { score: 720, label: '720p' };
+  if (/\bhd\b|@hd/.test(combined)) return { score: 1080, label: 'HD' };
+  if (/576/.test(combined)) return { score: 576, label: '576p' };
+  if (/540/.test(combined)) return { score: 540, label: '540p' };
+  if (/480/.test(combined)) return { score: 480, label: '480p' };
+  if (/360/.test(combined)) return { score: 360, label: '360p' };
+  if (/240/.test(combined)) return { score: 240, label: '240p' };
+  if (/\bsd\b|@sd/.test(combined)) return { score: 576, label: 'SD' };
+  return { score: 500, label: feedFormat || 'Auto' };
 }
 
 function detectStreamType(url: string): 'HLS' | 'MPEG-TS' | 'MP4' {
@@ -239,6 +266,7 @@ interface ParsedM3uEntry {
   tvgLanguage: string;
   groupTitle: string;
   name: string;
+  rawName: string;
   streamUrl: string;
   userAgent?: string;
   sourceName: string;
@@ -289,13 +317,15 @@ function parseM3uPlaylist(
     if (parsedUrl && currentAttrs) {
       const rawChno = currentAttrs['tvg-chno'] || '';
       const chnoNum = /^\d{1,5}$/.test(rawChno) ? parseInt(rawChno, 10) : null;
+      const rawDisplayName = currentName || currentAttrs['tvg-name'] || 'Unknown Channel';
       entries.push({
         tvgId: currentAttrs['tvg-id'] || '',
         tvgLogo: currentAttrs['tvg-logo'] || '',
         tvgChno: chnoNum && chnoNum > 0 ? chnoNum : null,
         tvgLanguage: (currentAttrs['tvg-language'] || '').toLowerCase(),
         groupTitle: currentAttrs['group-title'] || '',
-        name: cleanChannelDisplayName(currentName || currentAttrs['tvg-name'] || 'Unknown Channel'),
+        name: cleanChannelDisplayName(rawDisplayName),
+        rawName: rawDisplayName,
         streamUrl: parsedUrl.toString(),
         userAgent: currentUserAgent,
         sourceName,
@@ -535,35 +565,68 @@ async function buildDataset(
         continue;
       }
 
-      const stableId =
-        entry.tvgId ||
-        `custom:${entry.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+      const baseChannelKey = baseChannelId
+        ? baseChannelId.toLowerCase()
+        : `name:${normalizeChannelIdentityName(entry.name)}`;
 
-      const candidate: StreamCandidate = {
+      const qualityInfo = parseQualityScore(entry.rawName, apiFeed?.format, entry.tvgId);
+
+      const candidate: StreamCandidate & { _score: number; _tvgId: string } = {
         url: entry.streamUrl,
         userAgent: entry.userAgent,
-        qualityLabel: apiFeed?.format || undefined,
+        qualityLabel: qualityInfo.label,
+        _score: qualityInfo.score,
+        _tvgId: entry.tvgId,
       };
 
       const targetMap = verificationStatus === 'verified' ? verifiedGrouped : unverifiedGrouped;
-      const existing = targetMap.get(stableId);
+      // Also merge if same normalized channel name already exists under another ID
+      let existingKey = targetMap.has(baseChannelKey) ? baseChannelKey : '';
+      if (!existingKey) {
+        const targetNormName = normalizeChannelIdentityName(entry.name);
+        for (const [k, v] of targetMap.entries()) {
+          if (normalizeChannelIdentityName(v.entry.name) === targetNormName) {
+            existingKey = k;
+            break;
+          }
+        }
+      }
+
+      const existing = existingKey ? targetMap.get(existingKey) : undefined;
       if (existing) {
-        if (!existing.candidates.some((c) => c.url === candidate.url)) {
-          existing.candidates.push(candidate);
+        const existingCandidates = existing.candidates as Array<
+          StreamCandidate & { _score?: number; _tvgId?: string }
+        >;
+        if (!existingCandidates.some((c) => c.url === candidate.url)) {
+          existingCandidates.push(candidate);
         }
-        if (!existing.entry.tvgLogo && entry.tvgLogo) {
-          existing.entry.tvgLogo = entry.tvgLogo;
+        // Upgrade metadata to higher-quality feed if this variant has better resolution
+        const bestExistingScore = Math.max(
+          ...existingCandidates.map((c) => c._score ?? 0)
+        );
+        if (qualityInfo.score >= bestExistingScore) {
+          if (entry.tvgId) existing.entry.tvgId = entry.tvgId;
+          if (entry.tvgLogo) existing.entry.tvgLogo = entry.tvgLogo;
+          if (entry.groupTitle) existing.entry.groupTitle = entry.groupTitle;
+          if (apiFeed) existing.apiFeed = apiFeed;
+          if (apiChannel) existing.apiChannel = apiChannel;
+          // Keep clean channel name without duplicate SD/HD clutter
+          existing.entry.name = entry.name.replace(/\s+\b(HD|SD|4K HDR|4K)\b$/i, '').trim() || entry.name;
         }
-        if (!existing.entry.groupTitle && entry.groupTitle) {
-          existing.entry.groupTitle = entry.groupTitle;
-        }
+        existing.languages = Array.from(
+          new Set([...existing.languages, ...allKnownLangs])
+        );
       } else {
         if (seenStreamUrls.has(urlKey) && targetMap === unverifiedGrouped) {
           continue;
         }
         seenStreamUrls.add(urlKey);
-        targetMap.set(stableId, {
-          entry,
+        const cleanBaseEntry: ParsedM3uEntry = {
+          ...entry,
+          name: entry.name.replace(/\s+\b(HD|SD|4K HDR|4K)\b$/i, '').trim() || entry.name,
+        };
+        targetMap.set(baseChannelKey, {
+          entry: cleanBaseEntry,
           candidates: [candidate],
           reason,
           languages: allKnownLangs.length > 0 ? allKnownLangs : ['hin'],
@@ -594,7 +657,35 @@ async function buildDataset(
         group.entry.name
       );
 
-      const primary = group.candidates[0];
+      // Rank candidates strictly by highest quality first, then HTTPS preference
+      const scored = (
+        group.candidates as Array<StreamCandidate & { _score?: number }>
+      ).sort((a, b) => {
+        const scoreDiff = (b._score ?? 500) - (a._score ?? 500);
+        if (scoreDiff !== 0) return scoreDiff;
+        const aHttps = a.url.startsWith('https://') ? 1 : 0;
+        const bHttps = b.url.startsWith('https://') ? 1 : 0;
+        return bHttps - aHttps;
+      });
+
+      // Play ONLY higher quality feeds: discard low-resolution streams (e.g. 360p/480p/576p)
+      // whenever a higher-resolution (720p/1080p/4K) stream is available for the channel.
+      const maxScore = scored[0]?._score ?? 500;
+      const qualityCutoff = maxScore >= 720 ? 720 : maxScore;
+      const highQualityOnly: StreamCandidate[] = scored
+        .filter((c) => (c._score ?? 500) >= qualityCutoff)
+        .map(({ url, userAgent, qualityLabel }) => ({
+          url,
+          userAgent,
+          qualityLabel,
+        }));
+
+      const primary = highQualityOnly[0] || {
+        url: scored[0].url,
+        userAgent: scored[0].userAgent,
+        qualityLabel: scored[0].qualityLabel,
+      };
+
       return {
         id,
         tvgId: group.entry.tvgId || id,
@@ -603,14 +694,14 @@ async function buildDataset(
         logoUrl,
         streamUrl: primary.url,
         userAgent: primary.userAgent,
-        alternateStreams: group.candidates,
+        alternateStreams: highQualityOnly.length > 0 ? highQualityOnly : [primary],
         category,
         sourceCategory,
         sourceName: group.entry.sourceName,
         languages: group.languages,
         verificationStatus: status,
         verificationReason: group.reason,
-        format: group.apiFeed?.format || undefined,
+        format: primary.qualityLabel || group.apiFeed?.format || undefined,
         streamType: detectStreamType(primary.url),
       };
     });
