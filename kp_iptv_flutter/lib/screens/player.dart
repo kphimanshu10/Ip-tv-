@@ -43,18 +43,26 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
     final vc = VideoPlayerController.networkUrl(Uri.parse(ch.streamUrl));
     _videoController = vc;
-    await vc.initialize();
-    WakelockPlus.enable();
+    try {
+      await vc.initialize();
+      WakelockPlus.enable();
 
-    _chewieController = ChewieController(
-      videoPlayerController: vc,
-      autoPlay: true,
-      isLive: true,
-      aspectRatio: 16 / 9,
-      showControls: false,
-    );
-    _revealOverlay();
-    if (mounted) setState(() {});
+      _chewieController = ChewieController(
+        videoPlayerController: vc,
+        autoPlay: true,
+        isLive: true,
+        aspectRatio: 16 / 9,
+        showControls: false,
+      );
+      _revealOverlay();
+      if (mounted) setState(() {});
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Stream unavailable on ${ch.name}. Press ↑/↓ to switch.')),
+        );
+      }
+    }
   }
 
   void _stepChannel(int delta) {
