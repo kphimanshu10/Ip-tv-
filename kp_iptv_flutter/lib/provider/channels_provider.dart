@@ -139,21 +139,22 @@ class ChannelsProvider with ChangeNotifier {
           tvgLang =
               RegExp(r'tvg-language="([^"]*)"').firstMatch(line)?.group(1) ?? '';
         } else if (line.isNotEmpty && !line.startsWith('#') && name != null) {
+          final safeName = name;
           final baseId = (tvgId != null && tvgId.isNotEmpty)
               ? tvgId.split('@').first.toLowerCase()
-              : cleanBaseName(name).toLowerCase();
+              : cleanBaseName(safeName).toLowerCase();
           final langs = feedLangs[tvgId ?? ''] ?? [];
           final isHin = langs.contains('hin') ||
               (tvgLang ?? '').toLowerCase().contains('hin') ||
               hinTvgIds.contains(tvgId ?? '');
 
           if (isHin) {
-            final score = qualityScore(name, tvgId);
+            final score = qualityScore(safeName, tvgId);
             grouped.putIfAbsent(baseId, () => []).add(MapEntry(score, line));
             meta.putIfAbsent(
               baseId,
               () => {
-                'name': cleanBaseName(name),
+                'name': cleanBaseName(safeName),
                 'tvgId': tvgId ?? '',
                 'logo': logoUrl ?? '',
                 'group': groupTitle ?? '',
