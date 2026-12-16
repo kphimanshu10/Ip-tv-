@@ -1,0 +1,6 @@
+{
+  "name": "KP IPTV",
+  "description": "Indian DTH Set-Top Box IPTV Application with verified Hindi channels, numeric remote tuning, mini channel preview, EPG guide, parental lock, and stream diagnostics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,1222 @@
+import express, { Request, Response } from 'express';
+import fs from 'fs';
+import path from 'path';
+import { Readable } from 'stream';
+import { fileURLToPath } from 'url';
+import zlib from 'zlib';
+import type {
+  Channel,
+  ChannelDatasetStats,
+  ChannelsApiResponse,
+  DthCategory,
+  EpgProgramme,
+  StreamCandidate,
+  StreamProbeResult,
+  StreamSource,
+  VerificationReason,
+} from './src/types/iptv.ts';
+import { CATEGORY_BASE_NUMBERS, DTH_CATEGORIES } from './src/types/iptv.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+// Primary source repository: https://github.com/kananinirav/Indian-IPTV-App.git
+const STREAMS_CATALOG_URL =
+  'https://raw.githubusercontent.com/kananinirav/Indian-IPTV-App/refs/heads/master/data/streams.csv';
+const HINDI_M3U_URL = 'https://iptv-org.github.io/iptv/languages/hin.m3u';
+const INDIA_COUNTRIES_M3U_URL = 'https://iptv-org.github.io/iptv/countries/in.m3u';
+const API_CHANNELS_URL = 'https://iptv-org.github.io/api/channels.json';
+const API_FEEDS_URL = 'https://iptv-org.github.io/api/feeds.json';
+const API_LOGOS_URL = 'https://iptv-org.github.io/api/logos.json';
+
+const DEFAULT_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+interface IptvOrgChannel {
+  id: string;
+  name: string;
+  alt_names?: string[];
+  network?: string | null;
+  country?: string;
+  categories?: string[];
+  is_nsfw?: boolean;
+  closed?: string | null;
+}
+
+interface IptvOrgFeed {
+  channel: string;
+  id: string;
+  name: string;
+  languages?: string[];
+  format?: string | null;
+}
+
+interface IptvOrgLogo {
+  channel: string;
+  feed?: string | null;
+  in_use?: boolean;
+  url: string;
+}
+
+interface CachedDataset {
+  data: ChannelsApiResponse;
+  expiresAt: number;
+}
+
+interface CachedEpg {
+  programmesByChannel: Record<string, EpgProgramme[]>;
+  expiresAt: number;
+}
+
+let datasetCache: CachedDataset | null = null;
+const probeCache = new Map<string, { result: StreamProbeResult; expiresAt: number }>();
+const epgCache = new Map<string, CachedEpg>();
+
+const CACHE_TTL_MS = 1000 * 60 * 60 * 6; // 6 hours
+const EPG_CACHE_TTL_MS = 1000 * 60 * 60 * 2; // 2 hours
+
+function isSafeExternalUrl(raw: string): URL | null {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '0.0.0.0' ||
+      host === '[::1]' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = 12000
+): Promise<globalThis.Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseExtInfAttributes(line: string): {
+  attrs: Record<string, string>;
+  displayName: string;
+} {
+  const attrs: Record<string, string> = {};
+  // Split metadata and display name at the last comma outside quotes
+  let inQuotes = false;
+  let commaIndex = -1;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') inQuotes = !inQuotes;
+    else if (ch === ',' && !inQuotes) commaIndex = i;
+  }
+  const metaPart = commaIndex >= 0 ? line.slice(0, commaIndex) : line;
+  const displayName = commaIndex >= 0 ? line.slice(commaIndex + 1).trim() : '';
+
+  const attrRegex = /([a-zA-Z0-9_-]+)="([^"]*)"/g;
+  let match: RegExpExecArray | null;
+  while ((match = attrRegex.exec(metaPart)) !== null) {
+    attrs[match[1].toLowerCase()] = match[2].trim();
+  }
+  return { attrs, displayName };
+}
+
+function cleanChannelDisplayName(rawName: string): string {
+  return rawName
+    .replace(/\s*\((?:1080p|720p|576p|540p|480p|360p|240p|4K)\)/gi, '')
+    .replace(/\s*\[(?:Geo-blocked|Not 24\/7)\]/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function detectStreamType(url: string): 'HLS' | 'MPEG-TS' | 'MP4' {
+  const lower = url.toLowerCase();
+  if (lower.includes('.mp4')) return 'MP4';
+  if (lower.endsWith('.ts') || lower.includes('.ts?')) return 'MPEG-TS';
+  return 'HLS';
+}
+
+function mapToDthCategory(
+  apiCategories: string[] = [],
+  groupTitle = '',
+  sourceName = '',
+  channelName = ''
+): { category: DthCategory; sourceCategory: string } {
+  const rawCats = [
+    ...apiCategories.map((c) => c.toLowerCase().trim()),
+    ...groupTitle
+      .split(/[;,|/]/)
+      .map((c) => c.toLowerCase().trim())
+      .filter(Boolean),
+  ];
+
+  const sourceCategory = apiCategories[0] || groupTitle || sourceName || 'General';
+
+  const hasAny = (keywords: string[]) =>
+    rawCats.some((c) => keywords.some((k) => c === k || c.includes(k)));
+
+  if (hasAny(['sports', 'sport', 'cricket']) || sourceName.toLowerCase() === 'sports') {
+    return { category: 'Sports', sourceCategory };
+  }
+  if (hasAny(['movies', 'movie', 'cinema', 'film'])) {
+    return { category: 'Movies', sourceCategory };
+  }
+  if (hasAny(['news', 'business', 'legislative', 'weather'])) {
+    return { category: 'News', sourceCategory };
+  }
+  if (hasAny(['music', 'song'])) {
+    return { category: 'Music', sourceCategory };
+  }
+  if (hasAny(['kids', 'animation', 'cartoon', 'children'])) {
+    return { category: 'Kids', sourceCategory };
+  }
+  if (hasAny(['religious', 'devotional', 'spiritual', 'faith'])) {
+    return { category: 'Devotional', sourceCategory };
+  }
+  if (hasAny(['documentary', 'education', 'science', 'history'])) {
+    return { category: 'Documentary', sourceCategory };
+  }
+  if (hasAny(['entertainment', 'general', 'comedy', 'classic', 'series', 'family', 'drama'])) {
+    return { category: 'Entertainment', sourceCategory };
+  }
+  if (hasAny(['culture', 'lifestyle', 'cooking', 'travel', 'regional', 'auto', 'shop'])) {
+    return { category: 'Regional', sourceCategory };
+  }
+
+  // Fallback inference only when playlist group-title & API categories are completely missing
+  const lowerName = channelName.toLowerCase();
+  if (/(news|samachar|khabar|aaj tak|abp|ndtv|tv9|zeenews|bharat)/.test(lowerName)) {
+    return { category: 'News', sourceCategory: sourceCategory || 'News' };
+  }
+  if (/(movies|cinema|talkies|goldmines|filmy|b4u)/.test(lowerName)) {
+    return { category: 'Movies', sourceCategory: sourceCategory || 'Movies' };
+  }
+  if (/(music|9xm|jalwa|tashan|mastiii|hits|beats)/.test(lowerName)) {
+    return { category: 'Music', sourceCategory: sourceCategory || 'Music' };
+  }
+  if (/(aastha|sanskar|satsang|bhakti|sharnam|aadinath|adhyatm|ishwar|ved|peace)/.test(lowerName)) {
+    return { category: 'Devotional', sourceCategory: sourceCategory || 'Devotional' };
+  }
+  if (/(sports|cricket|star sports|sony ten|dd sports|eurosport)/.test(lowerName)) {
+    return { category: 'Sports', sourceCategory: sourceCategory || 'Sports' };
+  }
+  if (/(kids|cartoon|sonic|pogo|nick|hungama|chintu|disney)/.test(lowerName)) {
+    return { category: 'Kids', sourceCategory: sourceCategory || 'Kids' };
+  }
+
+  return { category: 'Regional', sourceCategory: sourceCategory || 'Regional' };
+}
+
+interface ParsedM3uEntry {
+  tvgId: string;
+  tvgLogo: string;
+  tvgChno: number | null;
+  tvgLanguage: string;
+  groupTitle: string;
+  name: string;
+  streamUrl: string;
+  userAgent?: string;
+  sourceName: string;
+}
+
+function parseM3uPlaylist(
+  text: string,
+  sourceName: string
+): { entries: ParsedM3uEntry[]; epgUrl: string } {
+  const lines = text.split(/\r?\n/);
+  let epgUrl = '';
+  const entries: ParsedM3uEntry[] = [];
+
+  let currentAttrs: Record<string, string> | null = null;
+  let currentName = '';
+  let currentUserAgent: string | undefined;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    if (line.startsWith('#EXTM3U')) {
+      const match = line.match(/(?:x-tvg-url|url-tvg)="([^"]+)"/i);
+      if (match) {
+        epgUrl = match[1].split(',')[0].trim();
+      }
+      continue;
+    }
+
+    if (line.startsWith('#EXTINF:')) {
+      const parsed = parseExtInfAttributes(line);
+      currentAttrs = parsed.attrs;
+      currentName = parsed.displayName;
+      currentUserAgent = parsed.attrs['http-user-agent'] || undefined;
+      continue;
+    }
+
+    if (line.startsWith('#EXTVLCOPT:http-user-agent=')) {
+      currentUserAgent = line.slice('#EXTVLCOPT:http-user-agent='.length).trim();
+      continue;
+    }
+
+    if (line.startsWith('#')) {
+      continue;
+    }
+
+    const parsedUrl = isSafeExternalUrl(line);
+    if (parsedUrl && currentAttrs) {
+      const rawChno = currentAttrs['tvg-chno'] || '';
+      const chnoNum = /^\d{1,5}$/.test(rawChno) ? parseInt(rawChno, 10) : null;
+      entries.push({
+        tvgId: currentAttrs['tvg-id'] || '',
+        tvgLogo: currentAttrs['tvg-logo'] || '',
+        tvgChno: chnoNum && chnoNum > 0 ? chnoNum : null,
+        tvgLanguage: (currentAttrs['tvg-language'] || '').toLowerCase(),
+        groupTitle: currentAttrs['group-title'] || '',
+        name: cleanChannelDisplayName(currentName || currentAttrs['tvg-name'] || 'Unknown Channel'),
+        streamUrl: parsedUrl.toString(),
+        userAgent: currentUserAgent,
+        sourceName,
+      });
+    }
+
+    currentAttrs = null;
+    currentName = '';
+    currentUserAgent = undefined;
+  }
+
+  return { entries, epgUrl };
+}
+
+async function fetchCatalogSources(): Promise<StreamSource[]> {
+  try {
+    const res = await fetchWithTimeout(STREAMS_CATALOG_URL, {}, 10000);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const csv = await res.text();
+    const sources: StreamSource[] = [];
+    for (const raw of csv.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || line.toLowerCase().startsWith('name,')) continue;
+      const commaIdx = line.indexOf(',');
+      if (commaIdx === -1) continue;
+      const name = line.slice(0, commaIdx).trim();
+      const streamUrl = line.slice(commaIdx + 1).trim();
+      if (name && isSafeExternalUrl(streamUrl)) {
+        sources.push({ name, streamUrl });
+      }
+    }
+    if (sources.length > 0) return sources;
+  } catch (err) {
+    console.warn('Fallback to primary Indian-IPTV-App stream sources:', err);
+  }
+  return [
+    {
+      name: 'Indian TV',
+      streamUrl: 'https://raw.githubusercontent.com/iptv-org/iptv/refs/heads/master/streams/in.m3u',
+    },
+    {
+      name: 'Sports',
+      streamUrl: 'https://iptv-org.github.io/iptv/categories/sports.m3u',
+    },
+  ];
+}
+
+function isHindiLanguageCode(code: string): boolean {
+  const c = code.trim().toLowerCase();
+  return c === 'hin' || c === 'hi' || c === 'hindi' || c.includes('hindi');
+}
+
+async function buildDataset(
+  extraPlaylists: Array<{ name: string; url: string }> = []
+): Promise<ChannelsApiResponse> {
+  const sources = await fetchCatalogSources();
+
+  // Fetch metadata APIs + Hindi verified playlist + Country IN playlist (with logos & group-title)
+  const [channelsRes, feedsRes, logosRes, hinM3uRes, inCountriesM3uRes] = await Promise.all([
+    fetchWithTimeout(API_CHANNELS_URL, {}, 15000).then((r) => (r.ok ? r.json() : [])),
+    fetchWithTimeout(API_FEEDS_URL, {}, 15000).then((r) => (r.ok ? r.json() : [])),
+    fetchWithTimeout(API_LOGOS_URL, {}, 15000).then((r) => (r.ok ? r.json() : [])),
+    fetchWithTimeout(HINDI_M3U_URL, {}, 15000).then((r) => (r.ok ? r.text() : '')),
+    fetchWithTimeout(INDIA_COUNTRIES_M3U_URL, {}, 15000).then((r) => (r.ok ? r.text() : '')),
+  ]);
+
+  const apiChannels = channelsRes as IptvOrgChannel[];
+  const apiFeeds = feedsRes as IptvOrgFeed[];
+  const apiLogos = logosRes as IptvOrgLogo[];
+
+  const channelMap = new Map<string, IptvOrgChannel>();
+  for (const c of apiChannels) {
+    channelMap.set(c.id, c);
+  }
+
+  const feedMap = new Map<string, IptvOrgFeed>();
+  for (const f of apiFeeds) {
+    feedMap.set(`${f.channel}@${f.id}`, f);
+  }
+
+  const logoMap = new Map<string, string>();
+  for (const l of apiLogos) {
+    if (!l.url) continue;
+    const key = l.feed ? `${l.channel}@${l.feed}` : l.channel;
+    if (!logoMap.has(key) || l.in_use) {
+      logoMap.set(key, l.url);
+    }
+    if (!logoMap.has(l.channel)) {
+      logoMap.set(l.channel, l.url);
+    }
+  }
+
+  // Track verified Hindi tvg-ids from iptv-org's hin.m3u
+  const hinPlaylistParsed = parseM3uPlaylist(hinM3uRes, 'Hindi Verified Feed');
+  const hinTvgIds = new Set<string>();
+  const hinStreamUrls = new Set<string>();
+  for (const entry of hinPlaylistParsed.entries) {
+    if (entry.tvgId) hinTvgIds.add(entry.tvgId);
+    hinStreamUrls.add(entry.streamUrl);
+  }
+
+  // Country M3U enriches logos & group-title for entries from streams/in.m3u
+  const inCountriesParsed = parseM3uPlaylist(inCountriesM3uRes, 'India Directory');
+  const countryMetaByUrl = new Map<string, ParsedM3uEntry>();
+  const countryMetaByTvgId = new Map<string, ParsedM3uEntry>();
+  for (const e of inCountriesParsed.entries) {
+    countryMetaByUrl.set(e.streamUrl, e);
+    if (e.tvgId && !countryMetaByTvgId.has(e.tvgId)) {
+      countryMetaByTvgId.set(e.tvgId, e);
+    }
+  }
+
+  // Fetch all streams.csv playlists + Hindi playlist + any extra custom playlists
+  const playlistJobs: Array<{ name: string; url: string }> = [
+    ...sources.map((s) => ({ name: s.name, url: s.streamUrl })),
+    { name: 'Hindi Verified', url: HINDI_M3U_URL },
+    ...extraPlaylists.filter((p) => isSafeExternalUrl(p.url) !== null),
+  ];
+
+  const fetchedPlaylists = await Promise.all(
+    playlistJobs.map(async (job) => {
+      try {
+        const res = await fetchWithTimeout(job.url, {}, 15000);
+        if (!res.ok) return { name: job.name, entries: [] as ParsedM3uEntry[], epgUrl: '' };
+        const text = await res.text();
+        const parsed = parseM3uPlaylist(text, job.name);
+        return { name: job.name, ...parsed };
+      } catch {
+        return { name: job.name, entries: [] as ParsedM3uEntry[], epgUrl: '' };
+      }
+    })
+  );
+
+  let discoveredEpgUrl = hinPlaylistParsed.epgUrl || inCountriesParsed.epgUrl || '';
+  for (const pl of fetchedPlaylists) {
+    if (pl.epgUrl && !discoveredEpgUrl) {
+      discoveredEpgUrl = pl.epgUrl;
+    }
+  }
+
+  let totalSourceStreams = 0;
+  let excludedNonHindiCount = 0;
+  let unsupportedCount = 0;
+
+  // Deduplicate by stable channel key (tvgId if present, else normalized name + url host)
+  const verifiedGrouped = new Map<
+    string,
+    {
+      entry: ParsedM3uEntry;
+      candidates: StreamCandidate[];
+      reason: VerificationReason;
+      languages: string[];
+      apiChannel?: IptvOrgChannel;
+      apiFeed?: IptvOrgFeed;
+    }
+  >();
+
+  const unverifiedGrouped = new Map<
+    string,
+    {
+      entry: ParsedM3uEntry;
+      candidates: StreamCandidate[];
+      reason: VerificationReason;
+      languages: string[];
+      apiChannel?: IptvOrgChannel;
+      apiFeed?: IptvOrgFeed;
+    }
+  >();
+
+  const seenStreamUrls = new Set<string>();
+
+  for (const pl of fetchedPlaylists) {
+    for (const rawEntry of pl.entries) {
+      totalSourceStreams++;
+
+      // Skip exact duplicate stream URLs across sources unless we want to merge metadata
+      const urlKey = rawEntry.streamUrl;
+      const countryMeta =
+        countryMetaByUrl.get(urlKey) ||
+        (rawEntry.tvgId ? countryMetaByTvgId.get(rawEntry.tvgId) : undefined);
+
+      const entry: ParsedM3uEntry = {
+        ...rawEntry,
+        tvgLogo: rawEntry.tvgLogo || countryMeta?.tvgLogo || '',
+        groupTitle: rawEntry.groupTitle || countryMeta?.groupTitle || '',
+      };
+
+      const [baseChannelId] = entry.tvgId.split('@');
+      const apiChannel = baseChannelId ? channelMap.get(baseChannelId) : undefined;
+      const apiFeed = entry.tvgId ? feedMap.get(entry.tvgId) : undefined;
+
+      // Exclude NSFW or explicitly closed channels
+      if (apiChannel?.is_nsfw || apiChannel?.closed) {
+        unsupportedCount++;
+        continue;
+      }
+
+      // Determine Language Verification strictly (never guessing solely from name)
+      const feedLangs = (apiFeed?.languages || []).map((l) => l.toLowerCase());
+      const tvgLangs = entry.tvgLanguage
+        ? entry.tvgLanguage
+            .split(/[;,/]/)
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean)
+        : [];
+
+      const allKnownLangs = Array.from(new Set([...feedLangs, ...tvgLangs]));
+
+      let verificationStatus: 'verified' | 'unverified' | 'excluded' = 'unverified';
+      let reason: VerificationReason = 'unverified';
+
+      if (tvgLangs.some(isHindiLanguageCode)) {
+        verificationStatus = 'verified';
+        reason = 'tvg_language_hin';
+      } else if (feedLangs.some(isHindiLanguageCode)) {
+        verificationStatus = 'verified';
+        reason = 'feeds_api_hin';
+      } else if (
+        (entry.tvgId && hinTvgIds.has(entry.tvgId)) ||
+        hinStreamUrls.has(entry.streamUrl) ||
+        entry.sourceName === 'Hindi Verified'
+      ) {
+        verificationStatus = 'verified';
+        reason = 'hin_playlist';
+      } else if (allKnownLangs.length > 0) {
+        // Explicit non-Hindi language metadata (e.g., eng, tam, tel, mar, ben, pan, mal, kan)
+        verificationStatus = 'excluded';
+        reason = 'non_hindi_excluded';
+      } else {
+        // No language metadata available -> unverified (hidden from TV interface, inspectable in Settings)
+        verificationStatus = 'unverified';
+        reason = 'unverified';
+      }
+
+      if (verificationStatus === 'excluded') {
+        excludedNonHindiCount++;
+        continue;
+      }
+
+      const stableId =
+        entry.tvgId ||
+        `custom:${entry.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+
+      const candidate: StreamCandidate = {
+        url: entry.streamUrl,
+        userAgent: entry.userAgent,
+        qualityLabel: apiFeed?.format || undefined,
+      };
+
+      const targetMap = verificationStatus === 'verified' ? verifiedGrouped : unverifiedGrouped;
+      const existing = targetMap.get(stableId);
+      if (existing) {
+        if (!existing.candidates.some((c) => c.url === candidate.url)) {
+          existing.candidates.push(candidate);
+        }
+        if (!existing.entry.tvgLogo && entry.tvgLogo) {
+          existing.entry.tvgLogo = entry.tvgLogo;
+        }
+        if (!existing.entry.groupTitle && entry.groupTitle) {
+          existing.entry.groupTitle = entry.groupTitle;
+        }
+      } else {
+        if (seenStreamUrls.has(urlKey) && targetMap === unverifiedGrouped) {
+          continue;
+        }
+        seenStreamUrls.add(urlKey);
+        targetMap.set(stableId, {
+          entry,
+          candidates: [candidate],
+          reason,
+          languages: allKnownLangs.length > 0 ? allKnownLangs : ['hin'],
+          apiChannel,
+          apiFeed,
+        });
+      }
+    }
+  }
+
+  // Helper to convert grouped map into deterministically numbered DTH Channels
+  const buildOrderedChannels = (
+    grouped: typeof verifiedGrouped,
+    status: 'verified' | 'unverified'
+  ): Channel[] => {
+    const items = Array.from(grouped.entries()).map(([id, group]) => {
+      const [baseId] = group.entry.tvgId.split('@');
+      const logoUrl =
+        group.entry.tvgLogo ||
+        (group.entry.tvgId ? logoMap.get(group.entry.tvgId) : undefined) ||
+        (baseId ? logoMap.get(baseId) : undefined) ||
+        '';
+
+      const { category, sourceCategory } = mapToDthCategory(
+        group.apiChannel?.categories || [],
+        group.entry.groupTitle,
+        group.entry.sourceName,
+        group.entry.name
+      );
+
+      const primary = group.candidates[0];
+      return {
+        id,
+        tvgId: group.entry.tvgId || id,
+        tvgChno: group.entry.tvgChno,
+        name: group.entry.name,
+        logoUrl,
+        streamUrl: primary.url,
+        userAgent: primary.userAgent,
+        alternateStreams: group.candidates,
+        category,
+        sourceCategory,
+        sourceName: group.entry.sourceName,
+        languages: group.languages,
+        verificationStatus: status,
+        verificationReason: group.reason,
+        format: group.apiFeed?.format || undefined,
+        streamType: detectStreamType(primary.url),
+      };
+    });
+
+    // Sort deterministically by category order then alphabetically by name (never random)
+    items.sort((a, b) => {
+      const catDiff = DTH_CATEGORIES.indexOf(a.category) - DTH_CATEGORIES.indexOf(b.category);
+      if (catDiff !== 0) return catDiff;
+      return a.name.localeCompare(b.name, 'en', { sensitivity: 'base' });
+    });
+
+    // Smart DTH Channel Numbering Engine
+    const usedNumbers = new Set<number>();
+    const categoryCounters: Record<DthCategory, number> = { ...CATEGORY_BASE_NUMBERS };
+
+    const allocateCategoryNumber = (cat: DthCategory): number => {
+      let num = categoryCounters[cat];
+      while (usedNumbers.has(num)) {
+        num++;
+      }
+      usedNumbers.add(num);
+      categoryCounters[cat] = num + 1;
+      return num;
+    };
+
+    // First honor valid unique LCN / tvg-chno if present
+    const assignedNumbers = new Map<string, number>();
+    for (const item of items) {
+      if (status === 'verified' && item.tvgChno && !usedNumbers.has(item.tvgChno)) {
+        usedNumbers.add(item.tvgChno);
+        assignedNumbers.set(item.id, item.tvgChno);
+      }
+    }
+
+    // Assign category-based numbers for remaining items
+    return items.map((item) => {
+      const num =
+        status === 'verified'
+          ? assignedNumbers.get(item.id) ?? allocateCategoryNumber(item.category)
+          : allocateCategoryNumber(item.category) + 5000;
+      return {
+        id: item.id,
+        tvgId: item.tvgId,
+        channelNumber: num,
+        autoChannelNumber: num,
+        name: item.name,
+        logoUrl: item.logoUrl,
+        streamUrl: item.streamUrl,
+        userAgent: item.userAgent,
+        alternateStreams: item.alternateStreams,
+        category: item.category,
+        sourceCategory: item.sourceCategory,
+        sourceName: item.sourceName,
+        languages: item.languages,
+        verificationStatus: item.verificationStatus,
+        verificationReason: item.verificationReason,
+        format: item.format,
+        streamType: item.streamType,
+        healthStatus: 'untested',
+      };
+    });
+  };
+
+  const verifiedChannels = buildOrderedChannels(verifiedGrouped, 'verified').sort(
+    (a, b) => a.channelNumber - b.channelNumber
+  );
+  const unverifiedChannels = buildOrderedChannels(unverifiedGrouped, 'unverified').sort(
+    (a, b) => a.channelNumber - b.channelNumber
+  );
+
+  // Count cached probe statuses
+  let tempOfflineCount = 0;
+  let probeUnsupportedCount = 0;
+  for (const ch of verifiedChannels) {
+    const cached = probeCache.get(ch.streamUrl);
+    if (cached && cached.expiresAt > Date.now()) {
+      ch.healthStatus = cached.result.status;
+      ch.lastLatencyMs = cached.result.latencyMs;
+      if (cached.result.status === 'temp_offline') tempOfflineCount++;
+      if (cached.result.status === 'unsupported') probeUnsupportedCount++;
+    }
+  }
+
+  const stats: ChannelDatasetStats = {
+    totalSourceStreams,
+    uniqueFeeds: verifiedChannels.length + unverifiedChannels.length,
+    verifiedHindiCount: verifiedChannels.length,
+    unverifiedCount: unverifiedChannels.length,
+    excludedNonHindiCount,
+    unsupportedCount: unsupportedCount + probeUnsupportedCount,
+    tempOfflineCount,
+    epgUrl: discoveredEpgUrl || 'https://epg.kanya.io/us/guide.xml.gz',
+    fetchedAt: Date.now(),
+  };
+
+  return {
+    sources,
+    verifiedChannels,
+    unverifiedChannels,
+    stats,
+  };
+}
+
+async function probeStream(
+  id: string,
+  url: string,
+  userAgent?: string,
+  force = false
+): Promise<StreamProbeResult> {
+  const cached = probeCache.get(url);
+  if (!force && cached && cached.expiresAt > Date.now()) {
+    return { ...cached.result, id };
+  }
+
+  const parsed = isSafeExternalUrl(url);
+  if (!parsed) {
+    return {
+      id,
+      url,
+      status: 'unsupported',
+      latencyMs: 0,
+      streamType: 'UNKNOWN',
+      error: 'Invalid or restricted stream URL',
+      checkedAt: Date.now(),
+    };
+  }
+
+  const startedAt = Date.now();
+  try {
+    const res = await fetchWithTimeout(
+      parsed.toString(),
+      {
+        method: 'GET',
+        headers: {
+          'User-Agent': userAgent || DEFAULT_USER_AGENT,
+          Accept: '*/*',
+        },
+      },
+      5000
+    );
+
+    const latencyMs = Date.now() - startedAt;
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+
+    if (res.status >= 500 || res.status === 429 || res.status === 408) {
+      const result: StreamProbeResult = {
+        id,
+        url,
+        status: 'temp_offline',
+        httpStatus: res.status,
+        latencyMs,
+        streamType: detectStreamType(url),
+        error: `Upstream temporary error (HTTP ${res.status})`,
+        checkedAt: Date.now(),
+      };
+      probeCache.set(url, { result, expiresAt: Date.now() + 1000 * 60 * 15 });
+      return result;
+    }
+
+    if (!res.ok) {
+      const result: StreamProbeResult = {
+        id,
+        url,
+        status: 'unsupported',
+        httpStatus: res.status,
+        latencyMs,
+        streamType: detectStreamType(url),
+        error: `Stream unavailable (HTTP ${res.status})`,
+        checkedAt: Date.now(),
+      };
+      probeCache.set(url, { result, expiresAt: Date.now() + CACHE_TTL_MS });
+      return result;
+    }
+
+    // Read small prefix to validate M3U8 manifest & extract codecs/resolution/audio languages
+    const reader = res.body?.getReader();
+    let sampleText = '';
+    if (reader) {
+      let bytesRead = 0;
+      while (bytesRead < 16384) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        bytesRead += value.byteLength;
+        sampleText += new TextDecoder().decode(value, { stream: true });
+      }
+      await reader.cancel().catch(() => {});
+    }
+
+    const isM3u8 =
+      sampleText.includes('#EXTM3U') ||
+      contentType.includes('mpegurl') ||
+      url.toLowerCase().includes('.m3u8');
+
+    if (isM3u8 && !sampleText.includes('#EXTM3U')) {
+      const result: StreamProbeResult = {
+        id,
+        url,
+        status: 'unsupported',
+        httpStatus: res.status,
+        latencyMs,
+        streamType: 'UNKNOWN',
+        error: 'Response is not a valid M3U8 playlist',
+        checkedAt: Date.now(),
+      };
+      probeCache.set(url, { result, expiresAt: Date.now() + CACHE_TTL_MS });
+      return result;
+    }
+
+    // Parse resolution, codecs, and audio track languages from HLS manifest
+    let resolution: string | undefined;
+    let codecs: string | undefined;
+    const audioLanguages: string[] = [];
+
+    if (isM3u8) {
+      const resMatch = sampleText.match(/RESOLUTION=(\d+x\d+)/i);
+      if (resMatch) resolution = resMatch[1];
+
+      const codecMatch = sampleText.match(/CODECS="([^"]+)"/i);
+      if (codecMatch) codecs = codecMatch[1];
+
+      const audioMatches = sampleText.matchAll(
+        /#EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*LANGUAGE="([^"]+)"/gi
+      );
+      for (const m of audioMatches) {
+        if (m[1]) audioLanguages.push(m[1].toLowerCase());
+      }
+    }
+
+    const result: StreamProbeResult = {
+      id,
+      url,
+      status: 'playable',
+      httpStatus: res.status,
+      latencyMs,
+      streamType: isM3u8 ? 'HLS' : detectStreamType(url),
+      resolution,
+      codecs,
+      audioLanguages: Array.from(new Set(audioLanguages)),
+      checkedAt: Date.now(),
+    };
+    probeCache.set(url, { result, expiresAt: Date.now() + CACHE_TTL_MS });
+    return result;
+  } catch (err) {
+    const latencyMs = Date.now() - startedAt;
+    const message = err instanceof Error ? err.message : 'Network probe failed';
+    const isTimeoutOrNet =
+      message.toLowerCase().includes('abort') ||
+      message.toLowerCase().includes('timeout') ||
+      message.toLowerCase().includes('fetch') ||
+      message.toLowerCase().includes('econnreset') ||
+      message.toLowerCase().includes('etimedout');
+
+    const result: StreamProbeResult = {
+      id,
+      url,
+      status: isTimeoutOrNet ? 'temp_offline' : 'unsupported',
+      latencyMs,
+      streamType: detectStreamType(url),
+      error: message.includes('abort') ? 'Connection timed out (5s)' : message,
+      checkedAt: Date.now(),
+    };
+    probeCache.set(url, { result, expiresAt: Date.now() + 1000 * 60 * 15 });
+    return result;
+  }
+}
+
+function parseXmltvDate(raw: string): number {
+  // Format: YYYYMMDDHHMMSS +0530
+  const m = raw.trim().match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\s*([+-]\d{4})?/);
+  if (!m) return 0;
+  const [, y, mo, d, h, mi, s, tz] = m;
+  const isoTz = tz ? `${tz.slice(0, 3)}:${tz.slice(3)}` : 'Z';
+  const parsed = Date.parse(`${y}-${mo}-${d}T${h}:${mi}:${s}${isoTz}`);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function decodeXmlEntities(str: string): string {
+  return str
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+function parseXmltvProgrammes(
+  xml: string,
+  allowedChannelIds: Set<string>
+): Record<string, EpgProgramme[]> {
+  const now = Date.now();
+  const minWindow = now - 1000 * 60 * 60 * 2;
+  const maxWindow = now + 1000 * 60 * 60 * 12;
+  const result: Record<string, EpgProgramme[]> = {};
+
+  const progRegex =
+    /<programme\s+([^>]*?)>([\s\S]*?)<\/programme>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = progRegex.exec(xml)) !== null) {
+    const attrsStr = match[1];
+    const body = match[2];
+
+    const chMatch = attrsStr.match(/channel="([^"]+)"/i);
+    if (!chMatch) continue;
+    const channelId = chMatch[1].trim();
+    if (allowedChannelIds.size > 0 && !allowedChannelIds.has(channelId)) {
+      continue;
+    }
+
+    const startMatch = attrsStr.match(/start="([^"]+)"/i);
+    const stopMatch = attrsStr.match(/stop="([^"]+)"/i);
+    if (!startMatch || !stopMatch) continue;
+
+    const start = parseXmltvDate(startMatch[1]);
+    const stop = parseXmltvDate(stopMatch[1]);
+    if (!start || !stop || stop < minWindow || start > maxWindow) continue;
+
+    const titleMatch = body.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const descMatch = body.match(/<desc[^>]*>([\s\S]*?)<\/desc>/i);
+    const catMatch = body.match(/<category[^>]*>([\s\S]*?)<\/category>/i);
+
+    const title = titleMatch ? decodeXmlEntities(titleMatch[1].trim()) : 'Live Broadcast';
+    const description = descMatch ? decodeXmlEntities(descMatch[1].trim()) : undefined;
+    const category = catMatch ? decodeXmlEntities(catMatch[1].trim()) : undefined;
+
+    if (!result[channelId]) result[channelId] = [];
+    result[channelId].push({
+      channelId,
+      title,
+      description,
+      category,
+      start,
+      stop,
+    });
+  }
+
+  for (const list of Object.values(result)) {
+    list.sort((a, b) => a.start - b.start);
+  }
+  return result;
+}
+
+function rewriteM3u8Manifest(content: string, baseUrl: string, ua?: string): string {
+  const makeProxyUrl = (target: string): string => {
+    try {
+      const resolved = new URL(target, baseUrl).toString();
+      const uaParam = ua ? `&ua=${encodeURIComponent(ua)}` : '';
+      return `/api/stream-proxy?url=${encodeURIComponent(resolved)}${uaParam}`;
+    } catch {
+      return target;
+    }
+  };
+
+  return content
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#')) {
+        // Rewrite URI="..." attributes inside #EXT-X-KEY, #EXT-X-MAP, #EXT-X-MEDIA, etc.
+        return line.replace(/URI="([^"]+)"/gi, (_m, uri) => `URI="${makeProxyUrl(uri)}"`);
+      }
+      return makeProxyUrl(trimmed);
+    })
+    .join('\n');
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '2mb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true, timestamp: Date.now() });
+  });
+
+  app.get('/api/channels', async (req: Request, res: Response) => {
+    try {
+      const forceRefresh = req.query.refresh === '1';
+      if (!forceRefresh && datasetCache && datasetCache.expiresAt > Date.now()) {
+        return res.json(datasetCache.data);
+      }
+      const data = await buildDataset();
+      datasetCache = {
+        data,
+        expiresAt: Date.now() + CACHE_TTL_MS,
+      };
+      res.json(data);
+    } catch (err) {
+      console.error('Failed to load IPTV dataset:', err);
+      res.status(502).json({
+        error: 'Unable to fetch channels from Indian-IPTV-App source repository.',
+      });
+    }
+  });
+
+  app.post('/api/channels/refresh', async (req: Request, res: Response) => {
+    try {
+      const customPlaylists = Array.isArray(req.body?.customPlaylists)
+        ? (req.body.customPlaylists as Array<{ name: string; url: string }>)
+        : [];
+      const data = await buildDataset(customPlaylists);
+      if (customPlaylists.length === 0) {
+        datasetCache = {
+          data,
+          expiresAt: Date.now() + CACHE_TTL_MS,
+        };
+      }
+      res.json(data);
+    } catch (err) {
+      console.error('Refresh error:', err);
+      res.status(502).json({ error: 'Failed to refresh playlists' });
+    }
+  });
+
+  app.post('/api/probe', async (req: Request, res: Response) => {
+    try {
+      const force = Boolean(req.body?.force);
+      if (Array.isArray(req.body?.urls)) {
+        const items = req.body.urls.slice(0, 25) as Array<{
+          id: string;
+          url: string;
+          userAgent?: string;
+        }>;
+        const results = await Promise.all(
+          items.map((item) => probeStream(item.id, item.url, item.userAgent, force))
+        );
+        return res.json({ results });
+      }
+
+      const { id = 'single', url, userAgent } = req.body || {};
+      if (!url || typeof url !== 'string') {
+        return res.status(400).json({ error: 'Missing url' });
+      }
+      const result = await probeStream(id, url, userAgent, force);
+      return res.json({ result });
+    } catch (err) {
+      console.error('Probe error:', err);
+      res.status(500).json({ error: 'Stream probe failed' });
+    }
+  });
+
+  app.get('/api/epg', async (req: Request, res: Response) => {
+    try {
+      const rawUrl =
+        typeof req.query.url === 'string' && req.query.url.trim()
+          ? req.query.url.trim()
+          : datasetCache?.data.stats.epgUrl || 'https://epg.kanya.io/us/guide.xml.gz';
+
+      const parsed = isSafeExternalUrl(rawUrl);
+      if (!parsed) {
+        return res.status(400).json({ error: 'Invalid EPG URL' });
+      }
+
+      const cacheKey = parsed.toString();
+      const cached = epgCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return res.json({ epgUrl: cacheKey, programmesByChannel: cached.programmesByChannel });
+      }
+
+      const response = await fetchWithTimeout(cacheKey, {}, 15000);
+      if (!response.ok) {
+        return res.json({ epgUrl: cacheKey, programmesByChannel: {} });
+      }
+
+      const arrayBuf = await response.arrayBuffer();
+      const buf = Buffer.from(arrayBuf);
+      let xmlText = '';
+      if (cacheKey.endsWith('.gz') || (buf[0] === 0x1f && buf[1] === 0x8b)) {
+        xmlText = zlib.gunzipSync(buf).toString('utf-8');
+      } else {
+        xmlText = buf.toString('utf-8');
+      }
+
+      const channelIds = new Set<string>();
+      if (datasetCache?.data) {
+        for (const c of datasetCache.data.verifiedChannels) {
+          if (c.tvgId) channelIds.add(c.tvgId);
+        }
+      }
+
+      const programmesByChannel = parseXmltvProgrammes(xmlText, channelIds);
+      epgCache.set(cacheKey, {
+        programmesByChannel,
+        expiresAt: Date.now() + EPG_CACHE_TTL_MS,
+      });
+
+      res.json({ epgUrl: cacheKey, programmesByChannel });
+    } catch (err) {
+      console.warn('EPG load skipped or unavailable:', err);
+      res.json({ epgUrl: '', programmesByChannel: {} });
+    }
+  });
+
+  app.get('/api/stream-proxy', async (req: Request, res: Response) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
+    const customUa = typeof req.query.ua === 'string' ? req.query.ua : undefined;
+
+    const parsed = isSafeExternalUrl(rawUrl);
+    if (!parsed) {
+      return res.status(400).json({ error: 'Invalid stream URL' });
+    }
+
+    const controller = new AbortController();
+    req.on('close', () => controller.abort());
+
+    try {
+      const upstream = await fetch(parsed.toString(), {
+        method: 'GET',
+        headers: {
+          'User-Agent': customUa || DEFAULT_USER_AGENT,
+          Accept: '*/*',
+        },
+        signal: controller.signal,
+      });
+
+      if (!upstream.ok) {
+        return res.status(upstream.status).send(`Upstream returned ${upstream.status}`);
+      }
+
+      const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+      const lowerUrl = parsed.pathname.toLowerCase();
+      const looksLikeM3u8 =
+        lowerUrl.endsWith('.m3u8') ||
+        lowerUrl.endsWith('.m3u') ||
+        contentType.includes('mpegurl');
+
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cache-Control', 'no-store');
+
+      if (looksLikeM3u8) {
+        const text = await upstream.text();
+        if (text.trimStart().startsWith('#EXTM3U')) {
+          const rewritten = rewriteM3u8Manifest(text, upstream.url || parsed.toString(), customUa);
+          res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+          return res.send(rewritten);
+        }
+        res.setHeader('Content-Type', contentType || 'text/plain');
+        return res.send(text);
+      }
+
+      if (contentType) {
+        res.setHeader('Content-Type', contentType);
+      }
+
+      if (!upstream.body) {
+        return res.status(502).end();
+      }
+
+      const nodeStream = Readable.fromWeb(upstream.body as unknown as import('stream/web').ReadableStream);
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+        else res.end();
+      });
+      nodeStream.pipe(res);
+    } catch (err) {
+      if (!controller.signal.aborted && !res.headersSent) {
+        const msg = err instanceof Error ? err.message : 'Proxy error';
+        res.status(502).json({ error: msg });
+      }
+    }
+  });
+
+  // Expose Flutter + Android 9 TV upgraded source file tree & file viewer
+  app.get('/api/flutter-source', (req: Request, res: Response) => {
+    const flutterRoot = path.join(__dirname, 'kp_iptv_flutter');
+    if (!fs.existsSync(flutterRoot)) {
+      return res.json({ exists: false, files: [] });
+    }
+    const requestedFile = typeof req.query.file === 'string' ? req.query.file : '';
+    if (requestedFile) {
+      const resolved = path.resolve(flutterRoot, requestedFile);
+      if (!resolved.startsWith(flutterRoot) || !fs.existsSync(resolved)) {
+        return res.status(404).json({ error: 'File not found' });
+      }
+      return res.json({ file: requestedFile, content: fs.readFileSync(resolved, 'utf-8') });
+    }
+
+    const walk = (dir: string): string[] => {
+      const out: string[] = [];
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) out.push(...walk(full));
+        else out.push(path.relative(flutterRoot, full));
+      }
+      return out.sort();
+    };
+    res.json({ exists: true, files: walk(flutterRoot) });
+  });
+
+  if (IS_PROD) {
+    const distDir = path.join(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`KP IPTV DTH Server running at http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();
