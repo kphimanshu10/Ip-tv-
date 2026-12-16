@@ -369,6 +369,18 @@ export const LiveTvPlayer: React.FC<LiveTvPlayerProps> = ({
           return;
         }
 
+        if (
+          channel.alternateStreams &&
+          mirrorIndex + 1 < channel.alternateStreams.length
+        ) {
+          emitDiag({
+            playbackState: 'reconnecting',
+            lastError: `Switching to backup HD feed (${mirrorIndex + 2}/${channel.alternateStreams.length})`,
+          });
+          onSwitchMirror(mirrorIndex + 1);
+          return;
+        }
+
         const msg = `Stream unreachable (${data.details || data.type})`;
         setPlaybackState('failed');
         setErrorMsg(msg);

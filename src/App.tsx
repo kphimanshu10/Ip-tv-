@@ -96,7 +96,7 @@ export default function App() {
   const [isMuted, setIsMuted] = useState(true); // Muted initially for reliable browser autoplay; one click unmutes
   const [isPaused, setIsPaused] = useState(false);
   const [isStandby, setIsStandby] = useState(false);
-  const [aspectRatio, setAspectRatio] = useState<'contain' | '16:9' | 'cover'>('contain');
+  const [aspectRatio, setAspectRatio] = useState<'contain' | '16:9' | 'cover'>('16:9');
   const [selectedAudioTrack, setSelectedAudioTrack] = useState(-1);
   const [selectedSubtitleTrack, setSelectedSubtitleTrack] = useState(-1);
   const [diagnostics, setDiagnostics] = useState<PlayerDiagnostics>(INITIAL_DIAGNOSTICS);
@@ -106,6 +106,7 @@ export default function App() {
   const [showInfoBar, setShowInfoBar] = useState(true);
   const [isBrowserOpen, setIsBrowserOpen] = useState(false);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
+  const [menuFocusIndex, setMenuFocusIndex] = useState(0);
   const [isGuideOpen, setIsGuideOpen] = useState(false);
   const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -173,12 +174,24 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setOsdToast(null), 3000);
   }, []);
 
+  const hasAttemptedAutoFullscreenRef = useRef(false);
+
+  const requestAppFullscreen = useCallback(() => {
+    if (
+      typeof document !== 'undefined' &&
+      !document.fullscreenElement &&
+      document.documentElement.requestFullscreen
+    ) {
+      document.documentElement.requestFullscreen().catch(() => {});
+    }
+  }, []);
+
   const triggerInfoBar = useCallback(() => {
     setShowInfoBar(true);
     if (infoTimerRef.current) window.clearTimeout(infoTimerRef.current);
     infoTimerRef.current = window.setTimeout(() => {
       setShowInfoBar(false);
-    }, 5500);
+    }, 3500);
   }, []);
 
   // Load EPG XMLTV
@@ -465,9 +478,111 @@ export default function App() {
     };
   }, [isBrowserOpen]);
 
+  const availableCategories = useMemo(
+    () =>
+      DTH_CATEGORIES.filter(
+        (cat) =>
+          !userState.settings.hiddenCategories.includes(cat) &&
+          channels.some((c) => c.category === cat)
+      ),
+    [channels, userState.settings.hiddenCategories]
+  );
+
+  const menuGridItems = useMemo(() => {
+    const items: Array<{
+      id: string;
+      title: string;
+      subtitle: string;
+      kind: 'cat' | 'tool';
+      onSelect: () => void;
+    }> = [
+      {
+        id: 'live-tv',
+        title: 'Live TV',
+        subtitle: `${visibleChannels.length} Channels`,
+        kind: 'cat',
+        onSelect: () => {
+          setBrowserCategory('ALL');
+          setIsMenuOpen(false);
+          setIsBrowserOpen(true);
+        },
+      },
+      ...availableCategories.map((cat) => ({
+        id: `cat-${cat}`,
+        title: cat,
+        subtitle: `${channels.filter((c) => c.category === cat).length} Channels`,
+        kind: 'cat' as const,
+        onSelect: () => {
+          setBrowserCategory(cat);
+          setIsMenuOpen(false);
+          setIsBrowserOpen(true);
+        },
+      })),
+      {
+        id: 'favs',
+        title: 'Favourites',
+        subtitle: `${userState.favouriteGroups.reduce((acc, g) => acc + g.channelIds.length, 0)} Saved`,
+        kind: 'cat',
+        onSelect: () => {
+          const firstFav = userState.favouriteGroups[0];
+          setBrowserCategory(firstFav ? `FAV:${firstFav.id}` : 'ALL');
+          setIsMenuOpen(false);
+          setIsBrowserOpen(true);
+        },
+      },
+      {
+        id: 'tool-guide',
+        title: 'TV Guide (EPG)',
+        subtitle: 'Schedule & Listings',
+        kind: 'tool',
+        onSelect: () => {
+          setIsMenuOpen(false);
+          setIsGuideOpen(true);
+        },
+      },
+      {
+        id: 'tool-health',
+        title: 'Stream Health',
+        subtitle: 'Network & Codec Info',
+        kind: 'tool',
+        onSelect: () => {
+          setIsMenuOpen(false);
+          setIsDiagnosticsOpen(true);
+        },
+      },
+      {
+        id: 'tool-sleep',
+        title: 'Sleep Timer',
+        subtitle: 'Auto Standby',
+        kind: 'tool',
+        onSelect: () => {
+          setIsMenuOpen(false);
+          setSettingsTab('sleep');
+          setIsSettingsOpen(true);
+        },
+      },
+      {
+        id: 'tool-settings',
+        title: 'Settings & Backup',
+        subtitle: 'PIN, Numbers, Verify',
+        kind: 'tool',
+        onSelect: () => {
+          setIsMenuOpen(false);
+          setSettingsTab('verify');
+          setIsSettingsOpen(true);
+        },
+      },
+    ];
+    return items;
+  }, [availableCategories, channels, visibleChannels.length, userState.favouriteGroups]);
+
   // Global Android TV / Keyboard Remote Key Listener
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!hasAttemptedAutoFullscreenRef.current) {
+        hasAttemptedAutoFullscreenRef.current = true;
+        requestAppFullscreen();
+      }
       const target = e.target as HTMLElement | null;
       const isTypingInInput =
         target &&
@@ -489,15 +604,41 @@ export default function App() {
         return;
       }
 
+      // Main Menu 4-column D-Pad Grid Navigation
+      if (isMenuOpen) {
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          setMenuFocusIndex((i) => (i + 1) % menuGridItems.length);
+          return;
+        }
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          setMenuFocusIndex((i) => (i - 1 + menuGridItems.length) % menuGridItems.length);
+          return;
+        }
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setMenuFocusIndex((i) => (i + 4 < menuGridItems.length ? i + 4 : i % 4));
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          setMenuFocusIndex((i) =>
+            i - 4 >= 0 ? i - 4 : Math.max(0, menuGridItems.length - 4 + (i % 4))
+          );
+          return;
+        }
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          menuGridItems[menuFocusIndex]?.onSelect();
+          return;
+        }
+      }
+
       if (e.key === 'Enter') {
         if (numericBuffer) {
           e.preventDefault();
           commitNumericInput(numericBuffer);
-          return;
-        }
-        if (isBrowserOpen && highlightedChannel) {
-          e.preventDefault();
-          tuneToChannel(highlightedChannel);
           return;
         }
         if (!isBrowserOpen && !isMenuOpen && !isGuideOpen && !isSettingsOpen && !isDiagnosticsOpen) {
@@ -507,7 +648,12 @@ export default function App() {
         }
       }
 
-      if (e.key === 'Escape' || e.key === 'Backspace') {
+      if (
+        e.key === 'Escape' ||
+        e.key === 'Backspace' ||
+        e.key === 'GoBack' ||
+        e.key === 'BrowserBack'
+      ) {
         e.preventDefault();
         if (pinPromptChannel) setPinPromptChannel(null);
         else if (isSettingsOpen) setIsSettingsOpen(false);
@@ -519,58 +665,65 @@ export default function App() {
         return;
       }
 
-      if (e.key === 'ArrowUp') {
+      if (e.key === 'ChannelUp' || e.key === 'PageUp') {
         e.preventDefault();
-        if (isBrowserOpen) {
-          const list = visibleChannels.filter((c) =>
-            browserCategory === 'ALL'
-              ? true
-              : browserCategory.startsWith('FAV:') || browserCategory === 'RECENT'
-                ? true
-                : c.category === browserCategory
-          );
-          if (list.length > 0) {
-            const idx = list.findIndex((c) => c.id === highlightedChannel?.id);
-            const next = idx <= 0 ? list[list.length - 1] : list[idx - 1];
-            setHighlightedChannel(next);
-          }
-        } else if (!isMenuOpen && !isGuideOpen && !isSettingsOpen) {
-          stepChannel(-1);
-        }
+        stepChannel(-1);
         return;
       }
 
-      if (e.key === 'ArrowDown') {
+      if (e.key === 'ChannelDown' || e.key === 'PageDown') {
         e.preventDefault();
-        if (isBrowserOpen) {
-          const list = visibleChannels.filter((c) =>
-            browserCategory === 'ALL'
-              ? true
-              : browserCategory.startsWith('FAV:') || browserCategory === 'RECENT'
-                ? true
-                : c.category === browserCategory
-          );
-          if (list.length > 0) {
-            const idx = list.findIndex((c) => c.id === highlightedChannel?.id);
-            const next = idx === -1 || idx >= list.length - 1 ? list[0] : list[idx + 1];
-            setHighlightedChannel(next);
-          }
-        } else if (!isMenuOpen && !isGuideOpen && !isSettingsOpen) {
-          stepChannel(1);
-        }
+        stepChannel(1);
         return;
       }
 
-      if (e.key.toLowerCase() === 'i') {
+      if (e.key === 'ArrowUp' && !isMenuOpen && !isGuideOpen && !isSettingsOpen && !isBrowserOpen) {
+        e.preventDefault();
+        stepChannel(-1);
+        return;
+      }
+
+      if (e.key === 'ArrowDown' && !isMenuOpen && !isGuideOpen && !isSettingsOpen && !isBrowserOpen) {
+        e.preventDefault();
+        stepChannel(1);
+        return;
+      }
+
+      if (
+        (e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+        !isMenuOpen &&
+        !isGuideOpen &&
+        !isSettingsOpen &&
+        !isBrowserOpen
+      ) {
         e.preventDefault();
         triggerInfoBar();
-      } else if (e.key.toLowerCase() === 'm') {
+        return;
+      }
+
+      if (e.key.toLowerCase() === 'i' || e.key === 'Info') {
         e.preventDefault();
+        triggerInfoBar();
+      } else if (e.key.toLowerCase() === 'm' || e.key === 'ContextMenu') {
+        e.preventDefault();
+        setMenuFocusIndex(0);
         setIsMenuOpen((p) => !p);
+      } else if (e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        setIsGuideOpen((g) => !g);
       } else if (e.key.toLowerCase() === 'l') {
         e.preventDefault();
         handleLastRecall();
-      } else if (e.key === ' ' || e.key.toLowerCase() === 'k') {
+      } else if (e.key === 'AudioVolumeMute') {
+        e.preventDefault();
+        setIsMuted((m) => !m);
+      } else if (
+        e.key === ' ' ||
+        e.key.toLowerCase() === 'k' ||
+        e.key === 'MediaPlayPause' ||
+        e.key === 'MediaPlay' ||
+        e.key === 'MediaPause'
+      ) {
         e.preventDefault();
         setIsPaused((p) => !p);
         triggerInfoBar();
@@ -586,13 +739,11 @@ export default function App() {
     isDiagnosticsOpen,
     isGuideOpen,
     isMenuOpen,
+    menuFocusIndex,
+    menuGridItems,
     isBrowserOpen,
-    highlightedChannel,
-    visibleChannels,
-    browserCategory,
     handleDigitPress,
     commitNumericInput,
-    tuneToChannel,
     handleLastRecall,
     stepChannel,
     triggerInfoBar,
@@ -676,16 +827,6 @@ export default function App() {
     }
   };
 
-  const availableCategories = useMemo(
-    () =>
-      DTH_CATEGORIES.filter(
-        (cat) =>
-          !userState.settings.hiddenCategories.includes(cat) &&
-          channels.some((c) => c.category === cat)
-      ),
-    [channels, userState.settings.hiddenCategories]
-  );
-
   const isCurrentFav = useMemo(
     () =>
       currentChannel
@@ -709,6 +850,12 @@ export default function App() {
     <div
       className="relative w-screen h-screen bg-[#050A14] text-slate-50 overflow-hidden select-none"
       onMouseMove={triggerInfoBar}
+      onClick={() => {
+        if (!hasAttemptedAutoFullscreenRef.current) {
+          hasAttemptedAutoFullscreenRef.current = true;
+          requestAppFullscreen();
+        }
+      }}
     >
       {/* Initial Loading State */}
       {loadingChannels && channels.length === 0 && (
@@ -1031,6 +1178,20 @@ export default function App() {
                   )}
                 </button>
                 <button
+                  onClick={() => {
+                    if (document.fullscreenElement) {
+                      document.exitFullscreen().catch(() => {});
+                    } else {
+                      requestAppFullscreen();
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg bg-[#0E1E3D] hover:bg-[#172F5C] border border-slate-700 text-xs font-semibold text-cyan-200"
+                  title="Toggle Fullscreen"
+                >
+                  <Maximize2 className="w-3.5 h-3.5 text-cyan-400" />
+                  Full
+                </button>
+                <button
                   onClick={() =>
                     setAspectRatio((a) =>
                       a === 'contain' ? '16:9' : a === '16:9' ? 'cover' : 'contain'
@@ -1039,7 +1200,6 @@ export default function App() {
                   className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg bg-[#0E1E3D] hover:bg-[#172F5C] border border-slate-700 text-xs font-mono-tabular text-slate-200"
                   title="Aspect Ratio"
                 >
-                  <Maximize2 className="w-3.5 h-3.5 text-cyan-400" />
                   {aspectRatio}
                 </button>
 
@@ -1083,7 +1243,7 @@ export default function App() {
 
       {/* MAIN DTH SET-TOP BOX MENU OVERLAY (MENU / M) */}
       {isMenuOpen && (
-        <div className="fixed inset-0 z-40 bg-[#050A14]/92 backdrop-blur-md flex items-center justify-center p-6">
+        <div className="fixed inset-0 z-40 bg-[#050A14]/94 backdrop-blur-md flex items-center justify-center p-6 md:p-10">
           <div className="w-full max-w-4xl rounded-2xl bg-[#081226] border border-cyan-500/30 p-6 md:p-8 shadow-2xl space-y-6">
             <div className="flex items-center justify-between border-b border-slate-800 pb-4">
               <div className="flex items-center gap-3">
@@ -1096,8 +1256,8 @@ export default function App() {
                   <h2 className="font-display text-xl font-bold text-white">
                     KP IPTV Main Menu
                   </h2>
-                  <p className="text-xs text-slate-400">
-                    Indian DTH Set-Top Box · {visibleChannels.length} Verified Hindi Channels
+                  <p className="text-xs text-slate-300">
+                    {visibleChannels.length} Verified Hindi Channels · Use D-Pad ↑↓←→ &amp; OK to Select · BACK to Close
                   </p>
                 </div>
               </div>
@@ -1109,109 +1269,84 @@ export default function App() {
               </button>
             </div>
 
-            {/* Category Navigation Grid (Only non-empty Hindi categories shown) */}
+            {/* Category Navigation Grid (D-Pad navigable) */}
             <div>
               <div className="text-xs font-semibold text-slate-400 mb-3">
                 BROWSE VERIFIED HINDI CATEGORIES
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                <button
-                  onClick={() => {
-                    setBrowserCategory('ALL');
-                    setIsMenuOpen(false);
-                    setIsBrowserOpen(true);
-                  }}
-                  className="px-4 py-3 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/40 text-left transition-colors"
-                >
-                  <div className="font-display text-sm font-bold text-cyan-200">Live TV</div>
-                  <div className="font-mono-tabular text-xs text-cyan-300/80">
-                    {visibleChannels.length} Channels
-                  </div>
-                </button>
-                {availableCategories.map((cat) => {
-                  const count = channels.filter((c) => c.category === cat).length;
-                  return (
-                    <button
-                      key={cat}
-                      onClick={() => {
-                        setBrowserCategory(cat);
-                        setIsMenuOpen(false);
-                        setIsBrowserOpen(true);
-                      }}
-                      className="px-4 py-3 rounded-xl bg-[#0D1A35] hover:bg-[#152852] border border-slate-800 hover:border-cyan-400/40 text-left transition-colors"
-                    >
-                      <div className="font-display text-sm font-bold text-white">{cat}</div>
-                      <div className="font-mono-tabular text-xs text-slate-400">
-                        {count} Channels
-                      </div>
-                    </button>
-                  );
-                })}
-                <button
-                  onClick={() => {
-                    const firstFav = userState.favouriteGroups[0];
-                    setBrowserCategory(firstFav ? `FAV:${firstFav.id}` : 'ALL');
-                    setIsMenuOpen(false);
-                    setIsBrowserOpen(true);
-                  }}
-                  className="px-4 py-3 rounded-xl bg-[#0D1A35] hover:bg-[#152852] border border-amber-500/30 text-left transition-colors"
-                >
-                  <div className="font-display text-sm font-bold text-amber-300 flex items-center gap-1.5">
-                    <Bookmark className="w-3.5 h-3.5" />
-                    Favourites
-                  </div>
-                  <div className="font-mono-tabular text-xs text-slate-400">
-                    {userState.favouriteGroups.reduce((acc, g) => acc + g.channelIds.length, 0)}{' '}
-                    Saved
-                  </div>
-                </button>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                {menuGridItems
+                  .filter((item) => item.kind === 'cat')
+                  .map((item) => {
+                    const globalIdx = menuGridItems.findIndex((m) => m.id === item.id);
+                    const focused = globalIdx === menuFocusIndex;
+                    return (
+                      <button
+                        key={item.id}
+                        onMouseEnter={() => setMenuFocusIndex(globalIdx)}
+                        onClick={item.onSelect}
+                        className={`px-4 py-3.5 rounded-xl text-left transition-colors border ${
+                          focused
+                            ? 'bg-cyan-500 text-slate-950 border-cyan-300 ring-2 ring-cyan-300 shadow-lg'
+                            : item.id === 'live-tv'
+                              ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-100 hover:bg-cyan-500/25'
+                              : item.id === 'favs'
+                                ? 'bg-[#0D1A35] border-amber-500/30 text-amber-300 hover:bg-[#152852]'
+                                : 'bg-[#0D1A35] border-slate-800 text-white hover:bg-[#152852]'
+                        }`}
+                      >
+                        <div className="font-display text-base font-bold flex items-center gap-1.5">
+                          {item.id === 'favs' && <Bookmark className="w-4 h-4" />}
+                          {item.title}
+                        </div>
+                        <div
+                          className={`font-mono-tabular text-xs mt-0.5 ${
+                            focused ? 'text-slate-900 font-semibold' : 'text-slate-400'
+                          }`}
+                        >
+                          {item.subtitle}
+                        </div>
+                      </button>
+                    );
+                  })}
               </div>
             </div>
 
-            {/* System Tools Row */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-800">
-              <button
-                onClick={() => {
-                  setIsMenuOpen(false);
-                  setIsGuideOpen(true);
-                }}
-                className="flex items-center gap-2.5 px-4 py-3 rounded-xl bg-[#0C1832] hover:bg-[#14274E] border border-slate-700/80 text-xs font-semibold text-white"
-              >
-                <CalendarClock className="w-4 h-4 text-cyan-400" />
-                TV Guide (EPG)
-              </button>
-              <button
-                onClick={() => {
-                  setIsMenuOpen(false);
-                  setIsDiagnosticsOpen(true);
-                }}
-                className="flex items-center gap-2.5 px-4 py-3 rounded-xl bg-[#0C1832] hover:bg-[#14274E] border border-slate-700/80 text-xs font-semibold text-white"
-              >
-                <Activity className="w-4 h-4 text-cyan-400" />
-                Stream Health
-              </button>
-              <button
-                onClick={() => {
-                  setIsMenuOpen(false);
-                  setSettingsTab('sleep');
-                  setIsSettingsOpen(true);
-                }}
-                className="flex items-center gap-2.5 px-4 py-3 rounded-xl bg-[#0C1832] hover:bg-[#14274E] border border-slate-700/80 text-xs font-semibold text-white"
-              >
-                <Moon className="w-4 h-4 text-amber-400" />
-                Sleep Timer
-              </button>
-              <button
-                onClick={() => {
-                  setIsMenuOpen(false);
-                  setSettingsTab('verify');
-                  setIsSettingsOpen(true);
-                }}
-                className="flex items-center gap-2.5 px-4 py-3 rounded-xl bg-[#0C1832] hover:bg-[#14274E] border border-slate-700/80 text-xs font-semibold text-white"
-              >
-                <Settings className="w-4 h-4 text-cyan-400" />
-                Settings &amp; Backup
-              </button>
+            {/* System Tools Row (D-Pad navigable) */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-slate-800">
+              {menuGridItems
+                .filter((item) => item.kind === 'tool')
+                .map((item) => {
+                  const globalIdx = menuGridItems.findIndex((m) => m.id === item.id);
+                  const focused = globalIdx === menuFocusIndex;
+                  const icon =
+                    item.id === 'tool-guide' ? (
+                      <CalendarClock className="w-4 h-4" />
+                    ) : item.id === 'tool-health' ? (
+                      <Activity className="w-4 h-4" />
+                    ) : item.id === 'tool-sleep' ? (
+                      <Moon className="w-4 h-4" />
+                    ) : (
+                      <Settings className="w-4 h-4" />
+                    );
+                  return (
+                    <button
+                      key={item.id}
+                      onMouseEnter={() => setMenuFocusIndex(globalIdx)}
+                      onClick={item.onSelect}
+                      className={`flex items-center gap-2.5 px-4 py-3.5 rounded-xl border text-sm font-semibold transition-colors ${
+                        focused
+                          ? 'bg-cyan-500 text-slate-950 border-cyan-300 ring-2 ring-cyan-300'
+                          : 'bg-[#0C1832] hover:bg-[#14274E] border-slate-700/80 text-white'
+                      }`}
+                    >
+                      <span className={focused ? 'text-slate-950' : 'text-cyan-400'}>
+                        {icon}
+                      </span>
+                      <span className="truncate">{item.title}</span>
+                    </button>
+                  );
+                })}
             </div>
           </div>
         </div>

@@ -22,6 +22,7 @@ class PlayerScreen extends StatefulWidget {
 
 class _PlayerScreenState extends State<PlayerScreen> {
   late Channel _currentChannel;
+  final FocusNode _playerFocus = FocusNode();
   VideoPlayerController? _videoController;
   ChewieController? _chewieController;
   String _numericBuffer = '';
@@ -56,6 +57,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (mounted) setState(() {});
   }
 
+  void _stepChannel(int delta) {
+    if (widget.allChannels.isEmpty) return;
+    final idx = widget.allChannels.indexWhere((c) => c.id == _currentChannel.id);
+    final nextIdx = idx == -1
+        ? 0
+        : (idx + delta + widget.allChannels.length) % widget.allChannels.length;
+    _currentChannel = widget.allChannels[nextIdx];
+    _initPlayer(_currentChannel);
+  }
+
   void _revealOverlay() {
     _overlayTimer?.cancel();
     setState(() => _showOverlay = true);
@@ -88,6 +99,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void dispose() {
     _numericTimer?.cancel();
     _overlayTimer?.cancel();
+    _playerFocus.dispose();
     WakelockPlus.disable();
     _chewieController?.dispose();
     _videoController?.dispose();
@@ -97,13 +109,33 @@ class _PlayerScreenState extends State<PlayerScreen> {
   @override
   Widget build(BuildContext context) {
     return KeyboardListener(
-      focusNode: FocusNode()..requestFocus(),
+      focusNode: _playerFocus,
+      autofocus: true,
       onKeyEvent: (event) {
         if (event is! KeyDownEvent) return;
-        final label = event.logicalKey.keyLabel;
+        final key = event.logicalKey;
+        final label = key.keyLabel;
+
         if (RegExp(r'^[0-9]$').hasMatch(label)) {
           _onDigit(label);
-        } else if (event.logicalKey == LogicalKeyboardKey.info) {
+        } else if (key == LogicalKeyboardKey.arrowUp ||
+            key == LogicalKeyboardKey.channelUp) {
+          _stepChannel(-1);
+        } else if (key == LogicalKeyboardKey.arrowDown ||
+            key == LogicalKeyboardKey.channelDown) {
+          _stepChannel(1);
+        } else if (key == LogicalKeyboardKey.select ||
+            key == LogicalKeyboardKey.enter ||
+            key == LogicalKeyboardKey.goBack ||
+            key == LogicalKeyboardKey.escape) {
+          Navigator.of(context).pop();
+        } else if (key == LogicalKeyboardKey.mediaPlayPause) {
+          final vc = _videoController;
+          if (vc != null) {
+            vc.value.isPlaying ? vc.pause() : vc.play();
+            _revealOverlay();
+          }
+        } else if (key == LogicalKeyboardKey.info) {
           _revealOverlay();
         }
       },
@@ -173,7 +205,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                             ),
                           ),
                           Text(
-                            '${_currentChannel.category} · Verified Hindi',
+                            '${_currentChannel.category} · Verified Hindi · ↑↓ Switch · 0-9 Tune',
                             style: const TextStyle(color: Colors.white70, fontSize: 13),
                           ),
                         ],

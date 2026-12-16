@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Lock, Search, Star, Tv, Unlock, X } from 'lucide-react';
 import type {
   Channel,
@@ -63,6 +63,8 @@ export const ChannelBrowserPanel: React.FC<ChannelBrowserPanelProps> = ({
   onClose,
 }) => {
   const listRef = useRef<HTMLDivElement | null>(null);
+  const catListRef = useRef<HTMLDivElement | null>(null);
+  const [focusPane, setFocusPane] = useState<'categories' | 'channels'>('channels');
 
   const allFavouriteIds = useMemo(() => {
     const set = new Set<string>();
@@ -133,7 +135,18 @@ export const ChannelBrowserPanel: React.FC<ChannelBrowserPanelProps> = ({
     );
   }, [channels, selectedCategory, searchQuery, favouriteGroups, recentChannelIds, hiddenCatSet]);
 
-  // Scroll highlighted row into view when navigating via D-pad UP/DOWN
+  // Keep a valid highlighted channel whenever filtered list changes
+  useEffect(() => {
+    if (!isOpen || filteredChannels.length === 0) return;
+    if (!highlightedChannel || !filteredChannels.some((c) => c.id === highlightedChannel.id)) {
+      const matchCurrent = currentChannel
+        ? filteredChannels.find((c) => c.id === currentChannel.id)
+        : undefined;
+      onHighlightChannel(matchCurrent || filteredChannels[0]);
+    }
+  }, [isOpen, filteredChannels, highlightedChannel, currentChannel, onHighlightChannel]);
+
+  // Scroll highlighted channel or selected category into view for TV D-pad navigation
   useEffect(() => {
     if (!isOpen || !highlightedChannel || !listRef.current) return;
     const el = listRef.current.querySelector(`[data-ch-id="${CSS.escape(highlightedChannel.id)}"]`);
@@ -141,6 +154,96 @@ export const ChannelBrowserPanel: React.FC<ChannelBrowserPanelProps> = ({
       el.scrollIntoView({ block: 'nearest' });
     }
   }, [isOpen, highlightedChannel]);
+
+  useEffect(() => {
+    if (!isOpen || !catListRef.current) return;
+    const el = catListRef.current.querySelector(
+      `[data-cat-key="${CSS.escape(selectedCategory)}"]`
+    );
+    if (el) {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+  }, [isOpen, selectedCategory]);
+
+  // Dedicated TV Remote D-Pad navigation inside ChannelBrowserPanel
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const handleKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && target.tagName === 'INPUT') {
+        if (e.key === 'ArrowDown' || e.key === 'Enter') {
+          e.preventDefault();
+          target.blur();
+          setFocusPane('channels');
+        }
+        return;
+      }
+
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        e.stopPropagation();
+        setFocusPane('categories');
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        e.stopPropagation();
+        setFocusPane('channels');
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        e.stopPropagation();
+        const delta = e.key === 'ArrowUp' ? -1 : 1;
+
+        if (focusPane === 'categories') {
+          if (categoryEntries.length === 0) return;
+          const idx = categoryEntries.findIndex((c) => c.key === selectedCategory);
+          const nextIdx =
+            idx === -1
+              ? 0
+              : (idx + delta + categoryEntries.length) % categoryEntries.length;
+          onSelectCategory(categoryEntries[nextIdx].key);
+        } else {
+          if (filteredChannels.length === 0) return;
+          const idx = filteredChannels.findIndex((c) => c.id === highlightedChannel?.id);
+          const nextIdx =
+            idx === -1
+              ? 0
+              : (idx + delta + filteredChannels.length) % filteredChannels.length;
+          onHighlightChannel(filteredChannels[nextIdx]);
+        }
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (focusPane === 'categories') {
+          setFocusPane('channels');
+        } else if (highlightedChannel) {
+          onTuneChannel(highlightedChannel);
+        }
+      } else if (e.key.toLowerCase() === 'f' && highlightedChannel) {
+        e.preventDefault();
+        e.stopPropagation();
+        onToggleFavourite(highlightedChannel.id);
+      } else if (e.key.toLowerCase() === 'k' && highlightedChannel) {
+        e.preventDefault();
+        e.stopPropagation();
+        onToggleLock(highlightedChannel.id);
+      }
+    };
+
+    window.addEventListener('keydown', handleKey, true);
+    return () => window.removeEventListener('keydown', handleKey, true);
+  }, [
+    isOpen,
+    focusPane,
+    categoryEntries,
+    selectedCategory,
+    filteredChannels,
+    highlightedChannel,
+    onSelectCategory,
+    onHighlightChannel,
+    onTuneChannel,
+    onToggleFavourite,
+    onToggleLock,
+  ]);
 
   if (!isOpen) return null;
 
@@ -159,56 +262,75 @@ export const ChannelBrowserPanel: React.FC<ChannelBrowserPanelProps> = ({
     : undefined;
 
   return (
-    <div className="fixed inset-0 z-30 bg-[#050A14]/92 backdrop-blur-md flex flex-col p-5 md:p-7">
+    <div className="fixed inset-0 z-30 bg-[#050A14]/94 backdrop-blur-md flex flex-col p-6 md:p-9">
       {/* Top Panel Header */}
       <div className="flex items-center justify-between gap-4 pb-4 border-b border-slate-800/80 shrink-0">
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3.5">
           <img
             src="/src/assets/images/kp_iptv_logo_1797417426824.jpg"
             alt="KP IPTV"
-            className="w-9 h-9 rounded-lg border border-cyan-400/30"
+            className="w-10 h-10 rounded-lg border border-cyan-400/30"
           />
           <div>
-            <h2 className="font-display text-lg font-bold text-white leading-tight">
+            <h2 className="font-display text-xl font-bold text-white leading-tight">
               DTH Channel Guide &amp; Browser
             </h2>
-            <p className="text-xs text-slate-400">
-              {channels.length} Verified Hindi Channels · Use D-Pad ↑↓←→ or Click · Press BACK to return to Live TV
+            <p className="text-xs text-slate-300">
+              {channels.length} Verified Hindi Channels · D-Pad ↑↓ Move · ←→ Switch Column · OK Tune · F Fav · BACK Exit
             </p>
           </div>
         </div>
 
         <button
           onClick={onClose}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#0F1E3B] hover:bg-[#172C54] border border-slate-700 text-xs font-semibold text-slate-200 transition-colors"
+          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#0F1E3B] hover:bg-[#172C54] border border-slate-700 text-xs font-semibold text-slate-100 transition-colors focus-visible:ring-2 focus-visible:ring-cyan-400"
         >
           <X className="w-4 h-4 text-cyan-400" />
-          Back to Full Screen (ESC)
+          Back to Full Screen (BACK)
         </button>
       </div>
 
       {/* 3-Column DTH Browsing Grid */}
       <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-5 pt-4">
         {/* LEFT PANEL: Categories */}
-        <aside className="lg:col-span-3 bg-[#081226]/90 border border-slate-800 rounded-xl flex flex-col min-h-0 overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-800/90 text-xs font-semibold text-slate-400">
-            Categories
+        <aside
+          className={`lg:col-span-3 bg-[#081226]/95 rounded-xl flex flex-col min-h-0 overflow-hidden transition-colors border ${
+            focusPane === 'categories'
+              ? 'border-cyan-400 ring-2 ring-cyan-400/35'
+              : 'border-slate-800'
+          }`}
+        >
+          <div className="px-4 py-3 border-b border-slate-800/90 flex items-center justify-between text-xs font-semibold text-slate-300">
+            <span>Categories</span>
+            {focusPane === 'categories' && (
+              <span className="text-cyan-400 font-mono-tabular">ACTIVE</span>
+            )}
           </div>
-          <div className="flex-1 overflow-y-auto p-2 space-y-1">
+          <div ref={catListRef} className="flex-1 overflow-y-auto p-2.5 space-y-1.5">
             {categoryEntries.map((item) => {
               const active = selectedCategory === item.key;
               return (
                 <button
                   key={item.key}
-                  onClick={() => onSelectCategory(item.key)}
-                  className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg text-sm transition-colors text-left ${
+                  data-cat-key={item.key}
+                  onClick={() => {
+                    onSelectCategory(item.key);
+                    setFocusPane('categories');
+                  }}
+                  className={`w-full flex items-center justify-between px-4 py-3 rounded-lg text-base transition-colors text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${
                     active
-                      ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-400/40 font-semibold'
-                      : 'text-slate-300 hover:bg-slate-800/60 border border-transparent'
+                      ? focusPane === 'categories'
+                        ? 'bg-cyan-500 text-slate-950 font-bold shadow-md'
+                        : 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/50 font-semibold'
+                      : 'text-slate-200 hover:bg-slate-800/60 border border-transparent'
                   }`}
                 >
                   <span className="truncate">{item.label}</span>
-                  <span className="font-mono-tabular text-xs text-slate-400 ml-2 shrink-0">
+                  <span
+                    className={`font-mono-tabular text-xs ml-2 shrink-0 ${
+                      active && focusPane === 'categories' ? 'text-slate-900' : 'text-slate-400'
+                    }`}
+                  >
                     {item.count}
                   </span>
                 </button>
@@ -218,20 +340,26 @@ export const ChannelBrowserPanel: React.FC<ChannelBrowserPanelProps> = ({
         </aside>
 
         {/* CENTRE PANEL: Ordered Channel List */}
-        <section className="lg:col-span-5 bg-[#081226]/90 border border-slate-800 rounded-xl flex flex-col min-h-0 overflow-hidden">
+        <section
+          className={`lg:col-span-5 bg-[#081226]/95 rounded-xl flex flex-col min-h-0 overflow-hidden transition-colors border ${
+            focusPane === 'channels'
+              ? 'border-cyan-400 ring-2 ring-cyan-400/35'
+              : 'border-slate-800'
+          }`}
+        >
           <div className="p-3 border-b border-slate-800/90 flex items-center gap-2.5 shrink-0">
             <Search className="w-4 h-4 text-slate-400 shrink-0" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="Search by channel name or number (e.g. 101)..."
+              placeholder="Search channel name or number..."
               className="w-full bg-transparent text-sm text-white placeholder-slate-500 focus:outline-none"
             />
             {searchQuery && (
               <button
                 onClick={() => onSearchChange('')}
-                className="text-xs text-slate-400 hover:text-white px-2 py-0.5 rounded bg-slate-800"
+                className="text-xs text-slate-300 hover:text-white px-2.5 py-1 rounded bg-slate-800"
               >
                 Clear
               </button>
@@ -254,33 +382,36 @@ export const ChannelBrowserPanel: React.FC<ChannelBrowserPanelProps> = ({
                   <div
                     key={ch.id}
                     data-ch-id={ch.id}
-                    onMouseEnter={() => onHighlightChannel(ch)}
+                    onMouseEnter={() => {
+                      setFocusPane('channels');
+                      onHighlightChannel(ch);
+                    }}
                     onClick={() => onTuneChannel(ch)}
-                    className={`flex items-center gap-3 px-3.5 py-2.5 cursor-pointer transition-colors ${
-                      isHighlighted
-                        ? 'bg-cyan-500/15'
+                    className={`flex items-center gap-3.5 px-4 py-3 cursor-pointer transition-colors ${
+                      isHighlighted && focusPane === 'channels'
+                        ? 'bg-cyan-500/25 ring-1 ring-inset ring-cyan-400'
                         : isPlaying
-                          ? 'bg-blue-600/15'
+                          ? 'bg-blue-600/20'
                           : 'hover:bg-slate-800/50'
                     }`}
                   >
                     <span
-                      className={`font-mono-tabular text-sm font-bold w-11 shrink-0 ${
+                      className={`font-mono-tabular text-base font-bold w-12 shrink-0 ${
                         isPlaying || isHighlighted ? 'text-cyan-300' : 'text-slate-400'
                       }`}
                     >
                       {formatChannelNumber(ch.channelNumber)}
                     </span>
 
-                    <ChannelLogo src={ch.logoUrl} name={ch.name} size="sm" />
+                    <ChannelLogo src={ch.logoUrl} name={ch.name} size="md" />
 
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
-                        <span className="text-sm font-medium text-white truncate">
+                        <span className="text-base font-semibold text-white truncate">
                           {ch.name}
                         </span>
                         {isPlaying && (
-                          <span className="text-[11px] font-semibold text-cyan-400 shrink-0">
+                          <span className="text-xs font-semibold text-cyan-400 shrink-0">
                             · Playing
                           </span>
                         )}
@@ -296,23 +427,23 @@ export const ChannelBrowserPanel: React.FC<ChannelBrowserPanelProps> = ({
                     >
                       <button
                         onClick={() => onToggleFavourite(ch.id)}
-                        className={`p-1.5 rounded-md transition-colors ${
+                        className={`p-2 rounded-md transition-colors ${
                           isFav
                             ? 'text-amber-400 bg-amber-500/10'
                             : 'text-slate-500 hover:text-slate-200 hover:bg-slate-800'
                         }`}
-                        title={isFav ? 'Remove from Favourites' : 'Add to Favourites'}
+                        title={isFav ? 'Remove from Favourites (F)' : 'Add to Favourites (F)'}
                       >
                         <Star className={`w-4 h-4 ${isFav ? 'fill-amber-400' : ''}`} />
                       </button>
                       <button
                         onClick={() => onToggleLock(ch.id)}
-                        className={`p-1.5 rounded-md transition-colors ${
+                        className={`p-2 rounded-md transition-colors ${
                           isChLocked
                             ? 'text-rose-400 bg-rose-500/10'
                             : 'text-slate-500 hover:text-slate-200 hover:bg-slate-800'
                         }`}
-                        title={isChLocked ? 'Unlock Channel' : 'Lock Channel with PIN'}
+                        title={isChLocked ? 'Unlock Channel (K)' : 'Lock Channel with PIN (K)'}
                       >
                         {isChLocked ? (
                           <Lock className="w-4 h-4" />
@@ -331,31 +462,29 @@ export const ChannelBrowserPanel: React.FC<ChannelBrowserPanelProps> = ({
         {/* RIGHT PANEL: Live Playing Preview Slot + Selected Channel Metadata */}
         <aside className="lg:col-span-4 flex flex-col gap-4 min-h-0">
           {/* Reserved 16:9 area where the persistent LiveTvPlayer docks seamlessly */}
-          <div className="w-full aspect-video rounded-xl border border-cyan-500/30 bg-black/40 overflow-hidden relative shrink-0 pointer-events-none">
-            {/* The real persistent <LiveTvPlayer> sits positioned cleanly over this slot */}
-          </div>
+          <div className="w-full aspect-video rounded-xl border border-cyan-500/35 bg-black/40 overflow-hidden relative shrink-0 pointer-events-none" />
 
-          <div className="flex-1 bg-[#081226]/90 border border-slate-800 rounded-xl p-4 flex flex-col justify-between min-h-0 overflow-y-auto">
+          <div className="flex-1 bg-[#081226]/95 border border-slate-800 rounded-xl p-5 flex flex-col justify-between min-h-0 overflow-y-auto">
             {previewInfoChannel ? (
               <div className="space-y-4">
                 <div className="flex items-start gap-3">
                   <ChannelLogo
                     src={previewInfoChannel.logoUrl}
                     name={previewInfoChannel.name}
-                    size="md"
+                    size="lg"
                   />
                   <div className="min-w-0 flex-1">
                     <div className="text-xs font-mono-tabular text-cyan-400">
                       CH {formatChannelNumber(previewInfoChannel.channelNumber)} ·{' '}
                       {previewInfoChannel.category}
                     </div>
-                    <h3 className="font-display text-lg font-bold text-white truncate">
+                    <h3 className="font-display text-xl font-bold text-white truncate">
                       {previewInfoChannel.name}
                     </h3>
                     <p className="text-xs text-slate-400">
                       {previewIsLocked
                         ? 'Parental Lock Active (PIN required to tune)'
-                        : `${previewInfoChannel.streamType} · Verified Hindi · ${previewInfoChannel.alternateStreams.length} feed(s)`}
+                        : `${previewInfoChannel.format || previewInfoChannel.streamType} · Verified Hindi`}
                     </p>
                   </div>
                 </div>
@@ -406,7 +535,7 @@ export const ChannelBrowserPanel: React.FC<ChannelBrowserPanelProps> = ({
             {previewInfoChannel && previewInfoChannel.id !== currentChannel?.id && (
               <button
                 onClick={() => onTuneChannel(previewInfoChannel)}
-                className="mt-4 w-full py-2.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-sm transition-colors"
+                className="mt-4 w-full py-3 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-sm transition-colors"
               >
                 Tune to CH {formatChannelNumber(previewInfoChannel.channelNumber)} (OK)
               </button>

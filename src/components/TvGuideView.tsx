@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CalendarClock, Lock, Search, X } from 'lucide-react';
 import type { Channel, DthCategory, EpgProgramme } from '../types/iptv';
 import { DTH_CATEGORIES } from '../types/iptv';
@@ -36,6 +36,8 @@ export const TvGuideView: React.FC<TvGuideViewProps> = ({
 }) => {
   const [selectedCat, setSelectedCat] = useState<'ALL' | DthCategory>('ALL');
   const [query, setQuery] = useState('');
+  const [focusedIndex, setFocusedIndex] = useState(0);
+  const rowsRef = useRef<HTMLDivElement | null>(null);
 
   const lockedSet = useMemo(() => new Set(lockedChannelIds), [lockedChannelIds]);
   const lockedCatSet = useMemo(() => new Set(lockedCategories), [lockedCategories]);
@@ -47,6 +49,11 @@ export const TvGuideView: React.FC<TvGuideViewProps> = ({
         (cat) => !hiddenCatSet.has(cat) && channels.some((c) => c.category === cat)
       ),
     [channels, hiddenCatSet]
+  );
+
+  const catTabs: Array<'ALL' | DthCategory> = useMemo(
+    () => ['ALL', ...availableCategories],
+    [availableCategories]
   );
 
   const visibleChannels = useMemo(() => {
@@ -62,13 +69,70 @@ export const TvGuideView: React.FC<TvGuideViewProps> = ({
     });
   }, [channels, selectedCat, query, hiddenCatSet]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const idx = currentChannel
+      ? visibleChannels.findIndex((c) => c.id === currentChannel.id)
+      : 0;
+    setFocusedIndex(idx >= 0 ? idx : 0);
+  }, [isOpen, selectedCat]);
+
+  useEffect(() => {
+    if (!isOpen || !rowsRef.current) return;
+    const el = rowsRef.current.querySelector(`[data-guide-idx="${focusedIndex}"]`);
+    if (el) el.scrollIntoView({ block: 'nearest' });
+  }, [isOpen, focusedIndex]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && target.tagName === 'INPUT') {
+        if (e.key === 'ArrowDown' || e.key === 'Enter') {
+          e.preventDefault();
+          target.blur();
+        }
+        return;
+      }
+
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (visibleChannels.length > 0) {
+          setFocusedIndex((i) => (i + 1) % visibleChannels.length);
+        }
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (visibleChannels.length > 0) {
+          setFocusedIndex((i) => (i - 1 + visibleChannels.length) % visibleChannels.length);
+        }
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        e.stopPropagation();
+        const delta = e.key === 'ArrowLeft' ? -1 : 1;
+        const idx = catTabs.indexOf(selectedCat);
+        const next = (idx + delta + catTabs.length) % catTabs.length;
+        setSelectedCat(catTabs[next]);
+        setFocusedIndex(0);
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        const ch = visibleChannels[focusedIndex];
+        if (ch) onTuneChannel(ch);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [isOpen, visibleChannels, focusedIndex, catTabs, selectedCat, onTuneChannel]);
+
   if (!isOpen) return null;
 
   const now = Date.now();
   const hasAnyXmltv = Object.keys(programmesByChannel).length > 0;
 
   return (
-    <div className="fixed inset-0 z-40 bg-[#050A14]/96 backdrop-blur-md flex flex-col p-5 md:p-7">
+    <div className="fixed inset-0 z-40 bg-[#050A14]/96 backdrop-blur-md flex flex-col p-6 md:p-9">
       <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-800 shrink-0">
         <div className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-lg bg-cyan-500/15 border border-cyan-400/30 flex items-center justify-center">
@@ -76,10 +140,10 @@ export const TvGuideView: React.FC<TvGuideViewProps> = ({
           </div>
           <div>
             <h2 className="font-display text-xl font-bold text-white">TV Guide (EPG)</h2>
-            <p className="text-xs text-slate-400">
+            <p className="text-xs text-slate-300">
               {hasAnyXmltv
                 ? `XMLTV Schedule Loaded · ${visibleChannels.length} Verified Hindi Channels`
-                : `Live Broadcast Slots (${epgUrl ? 'XMLTV returned no regional Hindi listings' : 'No XMLTV URL configured'}) · ${visibleChannels.length} Channels`}
+                : `Live Broadcast Slots (${epgUrl ? 'XMLTV returned no regional Hindi listings' : 'No XMLTV URL configured'}) · ↑↓ Browse · ←→ Category · OK Tune`}
             </p>
           </div>
         </div>
@@ -100,43 +164,40 @@ export const TvGuideView: React.FC<TvGuideViewProps> = ({
             className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#0F1E3B] hover:bg-[#172C54] border border-slate-700 text-xs font-semibold text-slate-200"
           >
             <X className="w-4 h-4 text-cyan-400" />
-            Close Guide
+            Close Guide (BACK)
           </button>
         </div>
       </div>
 
       {/* Category Filter Strip */}
       <div className="flex items-center gap-2 overflow-x-auto py-3 shrink-0">
-        <button
-          onClick={() => setSelectedCat('ALL')}
-          className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
-            selectedCat === 'ALL'
-              ? 'bg-cyan-500 text-slate-950'
-              : 'bg-[#0B1730] text-slate-300 hover:bg-[#132447] border border-slate-800'
-          }`}
-        >
-          All Categories
-        </button>
-        {availableCategories.map((cat) => (
+        {catTabs.map((cat) => (
           <button
             key={cat}
-            onClick={() => setSelectedCat(cat)}
-            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+            onClick={() => {
+              setSelectedCat(cat);
+              setFocusedIndex(0);
+            }}
+            className={`px-4 py-2 rounded-lg text-sm font-semibold whitespace-nowrap shrink-0 transition-colors ${
               selectedCat === cat
                 ? 'bg-cyan-500 text-slate-950'
                 : 'bg-[#0B1730] text-slate-300 hover:bg-[#132447] border border-slate-800'
             }`}
           >
-            {cat}
+            {cat === 'ALL' ? 'All Categories' : cat}
           </button>
         ))}
       </div>
 
       {/* EPG Schedule Table */}
-      <div className="flex-1 min-h-0 overflow-y-auto rounded-xl border border-slate-800 bg-[#081226]/90 divide-y divide-slate-800/60">
-        {visibleChannels.map((ch) => {
+      <div
+        ref={rowsRef}
+        className="flex-1 min-h-0 overflow-y-auto rounded-xl border border-slate-800 bg-[#081226]/95 divide-y divide-slate-800/60"
+      >
+        {visibleChannels.map((ch, idx) => {
           const isLocked = lockedSet.has(ch.id) || lockedCatSet.has(ch.category);
           const isCurrent = currentChannel?.id === ch.id;
+          const isFocused = idx === focusedIndex;
           const progs = programmesByChannel[ch.tvgId] || [];
           const currentProg = progs.find((p) => p.start <= now && p.stop >= now) || progs[0];
           const nextProg = currentProg
@@ -157,20 +218,26 @@ export const TvGuideView: React.FC<TvGuideViewProps> = ({
           return (
             <div
               key={ch.id}
+              data-guide-idx={idx}
+              onMouseEnter={() => setFocusedIndex(idx)}
               onClick={() => onTuneChannel(ch)}
-              className={`grid grid-cols-1 md:grid-cols-12 gap-4 items-center px-4 py-3 cursor-pointer transition-colors ${
-                isCurrent ? 'bg-cyan-500/10' : 'hover:bg-slate-800/40'
+              className={`grid grid-cols-1 md:grid-cols-12 gap-4 items-center px-5 py-3.5 cursor-pointer transition-colors ${
+                isFocused
+                  ? 'bg-cyan-500/20 ring-1 ring-inset ring-cyan-400'
+                  : isCurrent
+                    ? 'bg-blue-600/15'
+                    : 'hover:bg-slate-800/40'
               }`}
             >
               {/* Channel Number, Logo, Name */}
-              <div className="md:col-span-4 flex items-center gap-3 min-w-0">
-                <span className="font-mono-tabular text-sm font-bold text-cyan-300 w-11 shrink-0">
+              <div className="md:col-span-4 flex items-center gap-3.5 min-w-0">
+                <span className="font-mono-tabular text-base font-bold text-cyan-300 w-12 shrink-0">
                   {formatChannelNumber(ch.channelNumber)}
                 </span>
-                <ChannelLogo src={ch.logoUrl} name={ch.name} size="sm" />
+                <ChannelLogo src={ch.logoUrl} name={ch.name} size="md" />
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <span className="text-sm font-semibold text-white truncate">{ch.name}</span>
+                    <span className="text-base font-semibold text-white truncate">{ch.name}</span>
                     {isLocked && <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
                   </div>
                   <div className="text-xs text-slate-400">
@@ -181,7 +248,7 @@ export const TvGuideView: React.FC<TvGuideViewProps> = ({
 
               {/* Current Programme + Progress */}
               <div className="md:col-span-4 min-w-0">
-                <div className="flex items-center justify-between gap-2 text-xs mb-1">
+                <div className="flex items-center justify-between gap-2 text-xs mb-1.5">
                   <span className="font-medium text-white truncate">
                     {isLocked
                       ? 'Locked Channel (PIN Required)'
@@ -215,7 +282,11 @@ export const TvGuideView: React.FC<TvGuideViewProps> = ({
                 </div>
                 <button
                   type="button"
-                  className="px-3 py-1.5 rounded-md bg-[#112244] hover:bg-cyan-500 hover:text-slate-950 text-cyan-300 text-xs font-semibold shrink-0 transition-colors"
+                  className={`px-3.5 py-2 rounded-md text-xs font-semibold shrink-0 transition-colors ${
+                    isFocused
+                      ? 'bg-cyan-500 text-slate-950'
+                      : 'bg-[#112244] text-cyan-300'
+                  }`}
                 >
                   {isCurrent ? 'Watching' : 'Tune'}
                 </button>

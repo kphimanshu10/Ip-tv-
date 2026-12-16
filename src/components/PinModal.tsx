@@ -29,26 +29,46 @@ export const PinModal: React.FC<PinModalProps> = ({
   const [recoveryInput, setRecoveryInput] = useState('');
   const [newPinInput, setNewPinInput] = useState('');
 
-  if (!isOpen) return null;
+  const handleDigit = React.useCallback(
+    async (d: string) => {
+      if (digits.length >= 4) return;
+      const next = digits + d;
+      setDigits(next);
+      setError('');
 
-  const handleDigit = async (d: string) => {
-    if (digits.length >= 4) return;
-    const next = digits + d;
-    setDigits(next);
-    setError('');
-
-    if (next.length === 4) {
-      const hashed = await hashPin(next);
-      if (hashed === expectedPinHash) {
-        setDigits('');
-        setError('');
-        onSuccess();
-      } else {
-        setError('Incorrect 4-digit PIN. Try again.');
-        setTimeout(() => setDigits(''), 300);
+      if (next.length === 4) {
+        const hashed = await hashPin(next);
+        if (hashed === expectedPinHash) {
+          setDigits('');
+          setError('');
+          onSuccess();
+        } else {
+          setError('Incorrect 4-digit PIN. Try again.');
+          setTimeout(() => setDigits(''), 300);
+        }
       }
-    }
-  };
+    },
+    [digits, expectedPinHash, onSuccess]
+  );
+
+  React.useEffect(() => {
+    if (!isOpen || recoveryMode) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (/^[0-9]$/.test(e.key)) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleDigit(e.key);
+      } else if (e.key === 'Backspace') {
+        e.preventDefault();
+        e.stopPropagation();
+        setDigits((p) => p.slice(0, -1));
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [isOpen, recoveryMode, handleDigit]);
+
+  if (!isOpen) return null;
 
   const handleRecoverySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
