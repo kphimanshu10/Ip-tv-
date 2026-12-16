@@ -1290,6 +1290,158 @@ async function startServer() {
     res.json({ exists: true, files: walk(flutterRoot) });
   });
 
+  // Pure-Node PKZIP archive builder (CRC32 + deflateRaw) for Android 9 TV APK build bundle
+  const buildZipArchive = (
+    entries: Array<{ archivePath: string; data: Buffer; executable?: boolean }>
+  ): Buffer => {
+    const crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) {
+        c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      }
+      crcTable[n] = c >>> 0;
+    }
+    const crc32 = (buf: Buffer): number => {
+      let c = 0xffffffff;
+      for (let i = 0; i < buf.length; i++) {
+        c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+      }
+      return (c ^ 0xffffffff) >>> 0;
+    };
+
+    const now = new Date();
+    const dosTime =
+      ((now.getHours() & 0x1f) << 11) |
+      ((now.getMinutes() & 0x3f) << 5) |
+      ((now.getSeconds() >> 1) & 0x1f);
+    const dosDate =
+      (((Math.max(1980, now.getFullYear()) - 1980) & 0x7f) << 9) |
+      (((now.getMonth() + 1) & 0x0f) << 5) |
+      (now.getDate() & 0x1f);
+
+    const localParts: Buffer[] = [];
+    const centralParts: Buffer[] = [];
+    let offset = 0;
+
+    for (const entry of entries) {
+      const nameBuf = Buffer.from(entry.archivePath.replace(/\\/g, '/'), 'utf8');
+      const raw = entry.data;
+      const deflated = zlib.deflateRawSync(raw, { level: 6 });
+      const useDeflate = deflated.length < raw.length;
+      const compressed = useDeflate ? deflated : raw;
+      const method = useDeflate ? 8 : 0;
+      const crc = crc32(raw);
+
+      // Local File Header (30 bytes + filename)
+      const localHeader = Buffer.alloc(30);
+      localHeader.writeUInt32LE(0x04034b50, 0);
+      localHeader.writeUInt16LE(20, 4); // version needed: 2.0
+      localHeader.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
+      localHeader.writeUInt16LE(method, 8);
+      localHeader.writeUInt16LE(dosTime, 10);
+      localHeader.writeUInt16LE(dosDate, 12);
+      localHeader.writeUInt32LE(crc, 14);
+      localHeader.writeUInt32LE(compressed.length, 18);
+      localHeader.writeUInt32LE(raw.length, 22);
+      localHeader.writeUInt16LE(nameBuf.length, 26);
+      localHeader.writeUInt16LE(0, 28);
+
+      localParts.push(localHeader, nameBuf, compressed);
+
+      // Central Directory Header (46 bytes + filename)
+      const centralHeader = Buffer.alloc(46);
+      const unixMode = entry.executable ? 0o100755 : 0o100644;
+      centralHeader.writeUInt32LE(0x02014b50, 0);
+      centralHeader.writeUInt16LE((3 << 8) | 20, 4); // Unix + v2.0
+      centralHeader.writeUInt16LE(20, 6);
+      centralHeader.writeUInt16LE(0x0800, 8); // UTF-8 flag
+      centralHeader.writeUInt16LE(method, 10);
+      centralHeader.writeUInt16LE(dosTime, 12);
+      centralHeader.writeUInt16LE(dosDate, 14);
+      centralHeader.writeUInt32LE(crc, 16);
+      centralHeader.writeUInt32LE(compressed.length, 20);
+      centralHeader.writeUInt32LE(raw.length, 24);
+      centralHeader.writeUInt16LE(nameBuf.length, 28);
+      centralHeader.writeUInt16LE(0, 30);
+      centralHeader.writeUInt16LE(0, 32);
+      centralHeader.writeUInt16LE(0, 34);
+      centralHeader.writeUInt16LE(0, 36);
+      centralHeader.writeUInt32LE((unixMode << 16) >>> 0, 38);
+      centralHeader.writeUInt32LE(offset >>> 0, 42);
+
+      centralParts.push(centralHeader, nameBuf);
+      offset += localHeader.length + nameBuf.length + compressed.length;
+    }
+
+    const centralBuf = Buffer.concat(centralParts);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(0, 4);
+    eocd.writeUInt16LE(0, 6);
+    eocd.writeUInt16LE(entries.length, 8);
+    eocd.writeUInt16LE(entries.length, 10);
+    eocd.writeUInt32LE(centralBuf.length, 12);
+    eocd.writeUInt32LE(offset >>> 0, 16);
+    eocd.writeUInt16LE(0, 20);
+
+    return Buffer.concat([...localParts, centralBuf, eocd]);
+  };
+
+  app.get('/api/download-flutter-bundle.zip', (_req: Request, res: Response) => {
+    try {
+      const flutterRoot = path.join(__dirname, 'kp_iptv_flutter');
+      if (!fs.existsSync(flutterRoot)) {
+        return res.status(404).json({ error: 'Android TV source folder not found' });
+      }
+
+      const skipDirs = new Set(['build', '.dart_tool', '.gradle', '.idea']);
+      const entries: Array<{ archivePath: string; data: Buffer; executable?: boolean }> = [];
+
+      const collect = (dir: string) => {
+        for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (item.isDirectory()) {
+            if (!skipDirs.has(item.name)) {
+              collect(path.join(dir, item.name));
+            }
+          } else {
+            const full = path.join(dir, item.name);
+            const rel = path.relative(flutterRoot, full).replace(/\\/g, '/');
+            const isExec = rel.endsWith('.sh') || path.basename(rel) === 'gradlew';
+            entries.push({
+              archivePath: `kp-iptv-android9-tv/${rel}`,
+              data: fs.readFileSync(full),
+              executable: isExec,
+            });
+          }
+        }
+      };
+
+      collect(flutterRoot);
+
+      const workflowPath = path.join(__dirname, '.github/workflows/build-kp-iptv-apk.yml');
+      if (fs.existsSync(workflowPath)) {
+        entries.push({
+          archivePath: 'kp-iptv-android9-tv/.github/workflows/build-kp-iptv-apk.yml',
+          data: fs.readFileSync(workflowPath),
+        });
+      }
+
+      const zipBuf = buildZipArchive(entries);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        'attachment; filename="kp-iptv-android9-tv-source.zip"'
+      );
+      res.setHeader('Content-Length', String(zipBuf.length));
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(zipBuf);
+    } catch (err) {
+      console.error('Failed to package Android TV ZIP bundle:', err);
+      res.status(500).json({ error: 'Failed to create Android TV build ZIP bundle' });
+    }
+  });
+
   if (IS_PROD) {
     const distDir = path.join(__dirname, 'dist');
     app.use(express.static(distDir));

@@ -1,9 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
   Code2,
+  Copy,
   Download,
   FolderCog,
+  GitBranch,
   Hash,
   Info,
   Lock,
@@ -13,7 +16,9 @@ import {
   RotateCcw,
   ShieldCheck,
   Sliders,
+  Terminal,
   Trash2,
+  Tv,
   Upload,
   X,
 } from 'lucide-react';
@@ -101,10 +106,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // Sleep custom minutes
   const [customSleepMin, setCustomSleepMin] = useState('25');
 
-  // Flutter source browser
+  // Flutter source browser & APK Export / ADB Sideload Center
   const [flutterFiles, setFlutterFiles] = useState<string[]>([]);
   const [selectedFlutterFile, setSelectedFlutterFile] = useState('');
   const [flutterFileContent, setFlutterFileContent] = useState('');
+  const [tvIpAddress, setTvIpAddress] = useState('192.168.1.50');
+  const [downloadingZip, setDownloadingZip] = useState(false);
+  const [zipError, setZipError] = useState('');
+  const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -1073,26 +1082,217 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
 
-            {/* TAB 7: ABOUT & FLUTTER ANDROID TV SOURCE */}
+            {/* TAB 7: ABOUT, APK EXPORT & TV SIDELOAD CENTER */}
             {tab === 'about' && (
               <div className="space-y-5">
+                {/* Summary Banner */}
                 <div className="rounded-xl bg-[#0B1730] border border-slate-800 p-5 space-y-2 text-xs">
-                  <h3 className="font-display text-base font-bold text-white">
-                    KP IPTV — Indian DTH Set-Top Box (Phase 2)
-                  </h3>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="font-display text-base font-bold text-white flex items-center gap-2">
+                      <Tv className="w-4 h-4 text-cyan-400" />
+                      KP IPTV — Android 9+ TV APK Export &amp; Sideload Center
+                    </h3>
+                    <span className="font-mono-tabular text-[11px] text-cyan-300">
+                      com.kp.iptv · API 28+ · 16:9 Landscape
+                    </span>
+                  </div>
                   <p className="text-slate-300">
-                    Primary Channel Catalog: <span className="font-mono-tabular text-cyan-300">kananinirav/Indian-IPTV-App</span> (`data/streams.csv`) + verified Hindi language filtering via `iptv-org` metadata.
+                    Because this web preview container runs on Node.js without Flutter or Android SDK locally, you can compile the universal debug-signed release APK (<span className="font-mono-tabular text-cyan-300">KP-IPTV-android9-tv.apk</span>) automatically in GitHub Actions or locally with the downloadable one-click bundle below.
                   </p>
-                  <p className="text-slate-400">
-                    Android TV Target Package: <span className="font-mono-tabular text-slate-200">com.kp.iptv</span> · Minimum SDK: Android 9 (API 28) · 16:9 Landscape TV interface.
-                  </p>
+                </div>
+
+                {/* Option A & Option B Build Paths */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  {/* Option A: Cloud GitHub Actions APK Build */}
+                  <div className="rounded-xl bg-[#0B1730] border border-slate-800 p-5 flex flex-col justify-between gap-4 text-xs">
+                    <div className="space-y-2.5">
+                      <div className="flex items-center gap-2 text-cyan-300 font-semibold uppercase tracking-wider text-[11px]">
+                        <GitBranch className="w-4 h-4" />
+                        Option A · Cloud GitHub APK Build
+                      </div>
+                      <h4 className="font-display text-sm font-bold text-white">
+                        Automatic GitHub Actions Compiler
+                      </h4>
+                      <p className="text-slate-400 leading-relaxed">
+                        Pushing this workspace to GitHub automatically runs <span className="font-mono-tabular text-slate-200">.github/workflows/build-kp-iptv-apk.yml</span> (Java 17 + Flutter 3.27.4) and publishes the ready-to-install APK.
+                      </p>
+                      <ul className="space-y-1.5 text-slate-300 pt-1">
+                        <li className="flex items-start gap-2">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                          <span>Use the <strong className="text-white">GitHub</strong> button in chat or top bar to push to your repository.</span>
+                        </li>
+                        <li className="flex items-start gap-2">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                          <span>Open your repo&apos;s <strong className="text-white">Actions</strong> or <strong className="text-white">Releases</strong> tab to download <span className="font-mono-tabular text-cyan-300">KP-IPTV-android9-tv.apk</span>.</span>
+                        </li>
+                      </ul>
+                    </div>
+                    <div className="pt-3 border-t border-slate-800/80 font-mono-tabular text-[11px] text-slate-400">
+                      Workflow: build-kp-iptv-apk.yml · Target: Universal Release APK
+                    </div>
+                  </div>
+
+                  {/* Option B: Downloadable Local Build Bundle */}
+                  <div className="rounded-xl bg-[#0B1730] border border-slate-800 p-5 flex flex-col justify-between gap-4 text-xs">
+                    <div className="space-y-2.5">
+                      <div className="flex items-center gap-2 text-cyan-300 font-semibold uppercase tracking-wider text-[11px]">
+                        <Download className="w-4 h-4" />
+                        Option B · Offline Build Bundle (.zip)
+                      </div>
+                      <h4 className="font-display text-sm font-bold text-white">
+                        One-Click Local Android TV Package
+                      </h4>
+                      <p className="text-slate-400 leading-relaxed">
+                        Downloads the complete upgraded Flutter &amp; Android TV project with <span className="font-mono-tabular text-slate-200">build_apk.bat</span> (Windows) and <span className="font-mono-tabular text-slate-200">build_apk.sh</span> (macOS/Linux).
+                      </p>
+                    </div>
+
+                    <div className="space-y-2">
+                      {zipError && (
+                        <div className="px-3 py-2 rounded-lg bg-rose-500/15 border border-rose-400/30 text-rose-200 text-[11px]">
+                          {zipError}
+                        </div>
+                      )}
+                      <button
+                        disabled={downloadingZip}
+                        onClick={async () => {
+                          setZipError('');
+                          setDownloadingZip(true);
+                          try {
+                            const res = await fetch('/api/download-flutter-bundle.zip');
+                            if (!res.ok) {
+                              throw new Error(`Server returned HTTP ${res.status}`);
+                            }
+                            const blob = await res.blob();
+                            const url = URL.createObjectURL(blob);
+                            const a = document.createElement('a');
+                            a.href = url;
+                            a.download = 'kp-iptv-android9-tv-source.zip';
+                            document.body.appendChild(a);
+                            a.click();
+                            document.body.removeChild(a);
+                            URL.revokeObjectURL(url);
+                          } catch (err) {
+                            setZipError(
+                              err instanceof Error
+                                ? `Download failed: ${err.message}`
+                                : 'Failed to download Android TV ZIP bundle.'
+                            );
+                          } finally {
+                            setDownloadingZip(false);
+                          }
+                        }}
+                        className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-60 text-slate-950 font-bold text-xs transition-colors"
+                      >
+                        <Download className="w-4 h-4" />
+                        {downloadingZip
+                          ? 'Packaging Android TV Bundle...'
+                          : 'Download Android TV Project (.zip)'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Interactive ADB TV Sideload Helper */}
+                <div className="rounded-xl bg-[#0B1730] border border-slate-800 p-5 space-y-4 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h4 className="font-display text-sm font-bold text-white flex items-center gap-2">
+                        <Terminal className="w-4 h-4 text-cyan-400" />
+                        ADB Smart TV Sideload Helper
+                      </h4>
+                      <p className="text-slate-400 mt-0.5">
+                        Enable <strong className="text-slate-200">USB / Network Debugging</strong> under Android TV Developer Options, enter your TV&apos;s IP address, and run these commands:
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <label htmlFor="tv-ip-input" className="text-[11px] font-semibold text-slate-400">
+                        TV IP:
+                      </label>
+                      <input
+                        id="tv-ip-input"
+                        type="text"
+                        value={tvIpAddress}
+                        onChange={(e) => setTvIpAddress(e.target.value.replace(/[^0-9.]/g, ''))}
+                        placeholder="192.168.1.50"
+                        className="w-36 px-3 py-1.5 rounded-lg bg-[#050C1B] border border-slate-700 font-mono-tabular text-xs text-cyan-300 focus:border-cyan-400 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  {(() => {
+                    const cleanIp = tvIpAddress.trim() || '192.168.1.50';
+                    const commands = [
+                      {
+                        id: 'connect',
+                        label: '1. Connect to Android TV',
+                        cmd: `adb connect ${cleanIp}:5555`,
+                      },
+                      {
+                        id: 'install',
+                        label: '2. Install Universal APK',
+                        cmd: 'adb install -r KP-IPTV-android9-tv.apk',
+                      },
+                    ];
+                    return (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {commands.map((item) => {
+                          const isCopied = copiedCmd === item.id;
+                          return (
+                            <div
+                              key={item.id}
+                              className="rounded-lg bg-[#050C1B] border border-slate-800 p-3 flex items-center justify-between gap-3"
+                            >
+                              <div className="min-w-0">
+                                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
+                                  {item.label}
+                                </div>
+                                <code className="font-mono-tabular text-xs text-cyan-200 break-all">
+                                  {item.cmd}
+                                </code>
+                              </div>
+                              <button
+                                onClick={async () => {
+                                  try {
+                                    await navigator.clipboard.writeText(item.cmd);
+                                    setCopiedCmd(item.id);
+                                    setTimeout(() => setCopiedCmd(null), 2000);
+                                  } catch {
+                                    // ignore clipboard error in restricted frames
+                                  }
+                                }}
+                                className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#112244] hover:bg-cyan-500 hover:text-slate-950 text-cyan-300 font-semibold text-[11px] transition-colors"
+                              >
+                                {isCopied ? (
+                                  <>
+                                    <Check className="w-3.5 h-3.5" />
+                                    Copied
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3.5 h-3.5" />
+                                    Copy
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {flutterFiles.length > 0 && (
                   <div className="rounded-xl bg-[#0B1730] border border-slate-800 overflow-hidden">
-                    <div className="px-4 py-3 border-b border-slate-800 flex items-center gap-2 text-xs font-bold text-white">
-                      <Code2 className="w-4 h-4 text-cyan-400" />
-                      Upgraded Flutter &amp; Android 9 TV Project Files (`kp_iptv_flutter/`)
+                    <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-2 text-xs font-bold text-white">
+                      <span className="flex items-center gap-2">
+                        <Code2 className="w-4 h-4 text-cyan-400" />
+                        Upgraded Flutter &amp; Android 9 TV Source Files (<span className="font-mono-tabular text-cyan-300">kp_iptv_flutter/</span>)
+                      </span>
+                      <span className="font-mono-tabular text-[11px] font-normal text-slate-400">
+                        {flutterFiles.length} files
+                      </span>
                     </div>
                     <div className="grid grid-cols-1 md:grid-cols-12 h-72">
                       <div className="md:col-span-5 border-r border-slate-800 overflow-y-auto p-2 space-y-1">
