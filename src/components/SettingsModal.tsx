@@ -1119,11 +1119,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <ul className="space-y-1.5 text-slate-300 pt-1">
                         <li className="flex items-start gap-2">
                           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
-                          <span>Use the <strong className="text-white">GitHub</strong> button in chat or top bar to push to your repository.</span>
+                          <span>Use the <strong className="text-white">GitHub</strong> button in chat or top bar to push all files to your repository.</span>
                         </li>
                         <li className="flex items-start gap-2">
                           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
-                          <span>Open your repo&apos;s <strong className="text-white">Actions</strong> or <strong className="text-white">Releases</strong> tab to download <span className="font-mono-tabular text-cyan-300">KP-IPTV-android9-tv.apk</span>.</span>
+                          <span>After ~2 min in GitHub <strong className="text-white">Actions</strong>, download <span className="font-mono-tabular text-cyan-300">apk/KP-IPTV-android9-tv.apk</span> directly from your repo, <strong className="text-white">Releases</strong>, or <strong className="text-white">Artifacts</strong>.</span>
                         </li>
                       </ul>
                     </div>
