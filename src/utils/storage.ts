@@ -12,7 +12,7 @@ import {
 
 const STORAGE_KEYS = {
   STATE: 'kp_iptv_user_state_v1',
-  DATASET_CACHE: 'kp_iptv_dataset_cache_v2',
+  DATASET_CACHE: 'kp_iptv_dataset_cache_v6',
 };
 
 export const DEFAULT_RECOVERY_CODE = 'KP-9028';

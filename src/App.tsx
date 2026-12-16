@@ -126,6 +126,7 @@ export default function App() {
   const numericTimerRef = useRef<number | null>(null);
   const infoTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const recentPersistTimerRef = useRef<number | null>(null);
 
   // Parental PIN Lock session state
   const [sessionUnlockedIds, setSessionUnlockedIds] = useState<Set<string>>(() => new Set());
@@ -333,6 +334,13 @@ export default function App() {
 
   const currentIsLocked = isChannelLocked(currentChannel);
 
+  const visibleChannelsRef = useRef<Channel[]>(visibleChannels);
+  visibleChannelsRef.current = visibleChannels;
+  const channelsRef = useRef<Channel[]>(channels);
+  channelsRef.current = channels;
+  const currentChannelIdRef = useRef<string | null>(currentChannelId);
+  currentChannelIdRef.current = currentChannelId;
+
   const tuneToChannel = useCallback(
     (ch: Channel, closeOverlays = false) => {
       setIsStandby(false);
@@ -341,23 +349,31 @@ export default function App() {
       setSelectedAudioTrack(-1);
       setSelectedSubtitleTrack(-1);
 
-      if (ch.id !== currentChannelId) {
-        setUserState((prev) => {
-          const nextRecent = [
-            ch.id,
-            ...prev.recentChannelIds.filter((id) => id !== ch.id),
-          ].slice(0, 15);
-          return {
-            ...prev,
-            lastWatchedChannelId: ch.id,
-            recentChannelIds: nextRecent,
-          };
-        });
-      }
-
+      const prevId = currentChannelIdRef.current;
+      currentChannelIdRef.current = ch.id;
       setCurrentChannelId(ch.id);
       setHighlightedChannel(ch);
       triggerInfoBar();
+
+      if (ch.id !== prevId) {
+        if (recentPersistTimerRef.current) {
+          window.clearTimeout(recentPersistTimerRef.current);
+        }
+        recentPersistTimerRef.current = window.setTimeout(() => {
+          setUserState((prev) => {
+            if (prev.lastWatchedChannelId === ch.id) return prev;
+            const nextRecent = [
+              ch.id,
+              ...prev.recentChannelIds.filter((id) => id !== ch.id),
+            ].slice(0, 15);
+            return {
+              ...prev,
+              lastWatchedChannelId: ch.id,
+              recentChannelIds: nextRecent,
+            };
+          });
+        }, 450);
+      }
 
       if (closeOverlays) {
         setIsBrowserOpen(false);
@@ -369,35 +385,36 @@ export default function App() {
         setPinPromptChannel(ch);
       }
     },
-    [currentChannelId, isChannelLocked, triggerInfoBar]
+    [isChannelLocked, triggerInfoBar]
   );
 
   // Last Channel Recall (Feature 4)
   const handleLastRecall = useCallback(() => {
-    const prevId = userState.recentChannelIds.find((id) => id !== currentChannelId);
+    const activeId = currentChannelIdRef.current;
+    const prevId = userState.recentChannelIds.find((id) => id !== activeId);
     if (!prevId) {
       showToast('No previous channel in history');
       return;
     }
-    const target = channels.find((c) => c.id === prevId);
+    const target = channelsRef.current.find((c) => c.id === prevId);
     if (target) {
       tuneToChannel(target);
       showToast(`Recalled CH ${formatChannelNumber(target.channelNumber)} · ${target.name}`);
     }
-  }, [userState.recentChannelIds, currentChannelId, channels, tuneToChannel, showToast]);
+  }, [userState.recentChannelIds, tuneToChannel, showToast]);
 
-  // Previous / Next Channel switching
+  // Previous / Next Channel switching (zero-lag ref lookup)
   const stepChannel = useCallback(
     (delta: 1 | -1) => {
-      if (visibleChannels.length === 0) return;
-      const idx = visibleChannels.findIndex((c) => c.id === currentChannelId);
+      const list = visibleChannelsRef.current;
+      if (list.length === 0) return;
+      const activeId = currentChannelIdRef.current;
+      const idx = list.findIndex((c) => c.id === activeId);
       const nextIdx =
-        idx === -1
-          ? 0
-          : (idx + delta + visibleChannels.length) % visibleChannels.length;
-      tuneToChannel(visibleChannels[nextIdx]);
+        idx === -1 ? 0 : (idx + delta + list.length) % list.length;
+      tuneToChannel(list[nextIdx]);
     },
-    [visibleChannels, currentChannelId, tuneToChannel]
+    [tuneToChannel]
   );
 
   // Numeric Channel Input Commit (Feature 3)
@@ -410,14 +427,14 @@ export default function App() {
       setNumericBuffer('');
       if (!digits) return;
       const targetNum = parseInt(digits, 10);
-      const match = channels.find((c) => c.channelNumber === targetNum);
+      const match = channelsRef.current.find((c) => c.channelNumber === targetNum);
       if (match) {
         tuneToChannel(match, true);
       } else {
         showToast(`Channel ${digits.padStart(3, '0')} not available`);
       }
     },
-    [channels, tuneToChannel, showToast]
+    [tuneToChannel, showToast]
   );
 
   const handleDigitPress = useCallback(
@@ -604,32 +621,59 @@ export default function App() {
         return;
       }
 
-      // Main Menu 4-column D-Pad Grid Navigation
+      // Main Menu 2D D-Pad Grid Navigation (categories grid + tools row)
       if (isMenuOpen) {
+        const catCount = menuGridItems.filter((m) => m.kind === 'cat').length;
+        const toolCount = menuGridItems.length - catCount;
+        const cols = window.innerWidth >= 640 ? 4 : 2;
+        if (target && target.tagName === 'BUTTON') target.blur();
+
         if (e.key === 'ArrowRight') {
           e.preventDefault();
+          e.stopPropagation();
           setMenuFocusIndex((i) => (i + 1) % menuGridItems.length);
           return;
         }
         if (e.key === 'ArrowLeft') {
           e.preventDefault();
+          e.stopPropagation();
           setMenuFocusIndex((i) => (i - 1 + menuGridItems.length) % menuGridItems.length);
           return;
         }
         if (e.key === 'ArrowDown') {
           e.preventDefault();
-          setMenuFocusIndex((i) => (i + 4 < menuGridItems.length ? i + 4 : i % 4));
+          e.stopPropagation();
+          setMenuFocusIndex((i) => {
+            if (i < catCount) {
+              const nextCat = i + cols;
+              if (nextCat < catCount) return nextCat;
+              const col = i % cols;
+              return catCount + Math.min(col, Math.max(0, toolCount - 1));
+            }
+            const toolCol = (i - catCount) % cols;
+            return Math.min(toolCol, Math.max(0, catCount - 1));
+          });
           return;
         }
         if (e.key === 'ArrowUp') {
           e.preventDefault();
-          setMenuFocusIndex((i) =>
-            i - 4 >= 0 ? i - 4 : Math.max(0, menuGridItems.length - 4 + (i % 4))
-          );
+          e.stopPropagation();
+          setMenuFocusIndex((i) => {
+            if (i >= catCount) {
+              const col = (i - catCount) % cols;
+              const lastCatRowStart = Math.floor((catCount - 1) / cols) * cols;
+              const targetIdx = lastCatRowStart + col;
+              return targetIdx < catCount ? targetIdx : Math.max(0, catCount - 1);
+            }
+            if (i - cols >= 0) return i - cols;
+            const col = i % cols;
+            return catCount + Math.min(col, Math.max(0, toolCount - 1));
+          });
           return;
         }
         if (e.key === 'Enter') {
           e.preventDefault();
+          e.stopPropagation();
           menuGridItems[menuFocusIndex]?.onSelect();
           return;
         }
@@ -643,6 +687,7 @@ export default function App() {
         }
         if (!isBrowserOpen && !isMenuOpen && !isGuideOpen && !isSettingsOpen && !isDiagnosticsOpen) {
           e.preventDefault();
+          if (target && target.tagName === 'BUTTON') target.blur();
           setIsBrowserOpen(true);
           return;
         }
@@ -1096,9 +1141,11 @@ export default function App() {
                     <span className="text-cyan-300 font-medium">{currentChannel.category}</span>
                     <span aria-hidden="true">·</span>
                     <span className="font-mono-tabular uppercase">
-                      {diagnostics.playbackState === 'playing'
-                        ? `LIVE ${diagnostics.resolution !== '-' ? diagnostics.resolution : currentChannel.streamType}`
-                        : diagnostics.playbackState}
+                      {diagnostics.channelId === currentChannel.id
+                        ? diagnostics.playbackState === 'playing'
+                          ? `LIVE ${diagnostics.resolution !== '-' ? diagnostics.resolution : currentChannel.streamType}`
+                          : diagnostics.playbackState
+                        : 'TUNING'}
                     </span>
                     <span aria-hidden="true">·</span>
                     <span>Hindi Verified</span>
@@ -1282,9 +1329,13 @@ export default function App() {
                     const focused = globalIdx === menuFocusIndex;
                     return (
                       <button
+                        type="button"
                         key={item.id}
                         onMouseEnter={() => setMenuFocusIndex(globalIdx)}
-                        onClick={item.onSelect}
+                        onClick={(e) => {
+                          e.currentTarget.blur();
+                          item.onSelect();
+                        }}
                         className={`px-4 py-3.5 rounded-xl text-left transition-colors border ${
                           focused
                             ? 'bg-cyan-500 text-slate-950 border-cyan-300 ring-2 ring-cyan-300 shadow-lg'
@@ -1331,9 +1382,13 @@ export default function App() {
                     );
                   return (
                     <button
+                      type="button"
                       key={item.id}
                       onMouseEnter={() => setMenuFocusIndex(globalIdx)}
-                      onClick={item.onSelect}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        item.onSelect();
+                      }}
                       className={`flex items-center gap-2.5 px-4 py-3.5 rounded-xl border text-sm font-semibold transition-colors ${
                         focused
                           ? 'bg-cyan-500 text-slate-950 border-cyan-300 ring-2 ring-cyan-300'

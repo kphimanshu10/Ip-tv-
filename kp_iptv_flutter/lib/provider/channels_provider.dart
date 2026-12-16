@@ -10,6 +10,26 @@ class ChannelsProvider with ChangeNotifier {
       'https://raw.githubusercontent.com/kananinirav/Indian-IPTV-App/refs/heads/master/data/streams.csv';
   static const hindiM3uUrl =
       'https://iptv-org.github.io/iptv/languages/hin.m3u';
+  static const iptvOrgIndexM3uUrl =
+      'https://iptv-org.github.io/iptv/index.m3u';
+  static const abidrGistUrl =
+      'https://gist.githubusercontent.com/abidr/b1f537c511d1f1df965d7f3ff0f2ec36/raw';
+  static const ddSports10Url =
+      'https://d3qs3d2rkhfqrt.cloudfront.net/out/v1/b17adfe543354fdd8d189b110617cddd/index.m3u8';
+  static const cricketGoldUrl =
+      'https://streams2.sofast.tv/ptnr-yupptv/title-cricketgold/v1/master/611d79b11b77e2f571934fd80ca1413453772ac7/b2048bb8-1686-4432-aa50-647245383e0c/manifest.m3u8';
+  static const willowSportsUrl =
+      'https://d36r8jifhgsk5j.cloudfront.net/Willow_TV.m3u8';
+  static const pickleballNowUrl =
+      'https://distro-timesgroup.vgcdn.net/vglive-sk-843549/playlist.m3u8';
+  static const sportsAllowIds = {
+    'ddsports.in',
+    'cricketgold.au',
+    'willowsports.us',
+    'pickleballnow.in',
+    'starsportskhel.in',
+    'kabaddi24x7.in',
+  };
   static const apiChannelsUrl = 'https://iptv-org.github.io/api/channels.json';
   static const apiFeedsUrl = 'https://iptv-org.github.io/api/feeds.json';
 
@@ -74,7 +94,9 @@ class ChannelsProvider with ChangeNotifier {
       http.get(Uri.parse(apiChannelsUrl)),
       http.get(Uri.parse(apiFeedsUrl)),
       http.get(Uri.parse(hindiM3uUrl)),
+      http.get(Uri.parse(iptvOrgIndexM3uUrl)),
       ...sources.map((s) => http.get(Uri.parse(s.streamUrl))),
+      http.get(Uri.parse(abidrGistUrl)),
     ]);
 
     final apiChannels = jsonDecode(responses[0].body) as List<dynamic>;
@@ -115,12 +137,21 @@ class ChannelsProvider with ChangeNotifier {
 
     String cleanBaseName(String rawName) {
       return rawName
-          .replaceAll(RegExp(r'\s*\((?:2160p|1080p|720p|576p|540p|480p|360p|240p|4K|HD|SD)\)', caseSensitive: false), '')
-          .replaceAll(RegExp(r'\s+\b(?:HD|SD|4K HDR|4K)\b$', caseSensitive: false), '')
+          .replaceAll(RegExp(r'^(?:IN|UK|USA):\s*', caseSensitive: false), '')
+          .replaceAll(
+              RegExp(
+                  r'\s*\((?:2160p|1080p|720p|576p|540p|480p|360p|240p|4K|HD|SD|VPN|UK Time|US Pacific Time)\)',
+                  caseSensitive: false),
+              '')
+          .replaceAll(
+              RegExp(r'\s+\b(?:HD|SD|4K HDR|4K)\b$', caseSensitive: false), '')
           .trim();
     }
 
+    final abidrResponseIndex = responses.length - 1;
     for (var i = 2; i < responses.length; i++) {
+      if (responses[i].statusCode != 200) continue;
+      final isAbidrGist = i == abidrResponseIndex;
       final lines = responses[i].body.split('\n');
       String? name;
       String? tvgId;
@@ -139,25 +170,47 @@ class ChannelsProvider with ChangeNotifier {
           tvgLang =
               RegExp(r'tvg-language="([^"]*)"').firstMatch(line)?.group(1) ?? '';
         } else if (line.isNotEmpty && !line.startsWith('#') && name != null) {
+          if (line.contains('hdnea=exp=1594')) {
+            name = null;
+            continue;
+          }
           final safeName = name;
-          final baseId = (tvgId != null && tvgId.isNotEmpty)
-              ? tvgId.split('@').first.toLowerCase()
-              : cleanBaseName(safeName).toLowerCase();
+          final isDdSports10 = line == ddSports10Url;
+          final tvgParts = (tvgId ?? '').split('@');
+          final suffix = tvgParts.length > 1 ? tvgParts[1].toLowerCase() : '';
+          final isDistinctEdition =
+              suffix == 'uk' || suffix == 'nepal' || suffix == 'plus2' || suffix == 'us';
+          final rawBaseId = tvgParts.first.toLowerCase();
+          final baseId = isDdSports10
+              ? 'ddsports.in@1.0'
+              : (tvgId != null && tvgId.isNotEmpty)
+                  ? (isDistinctEdition ? '$rawBaseId@$suffix' : rawBaseId)
+                  : cleanBaseName(safeName).toLowerCase();
           final langs = feedLangs[tvgId ?? ''] ?? [];
-          final isHin = langs.contains('hin') ||
+          final isAllowedSport = sportsAllowIds.contains(rawBaseId);
+          final isHin = isDdSports10 ||
+              isAbidrGist ||
+              isAllowedSport ||
+              langs.contains('hin') ||
               (tvgLang ?? '').toLowerCase().contains('hin') ||
               hinTvgIds.contains(tvgId ?? '');
 
           if (isHin) {
-            final score = qualityScore(safeName, tvgId);
+            final score = isDdSports10
+                ? 1080
+                : isAbidrGist
+                    ? 400
+                    : qualityScore(safeName, tvgId);
             grouped.putIfAbsent(baseId, () => []).add(MapEntry(score, line));
             meta.putIfAbsent(
               baseId,
               () => {
-                'name': cleanBaseName(safeName),
+                'name': isDdSports10 ? 'DD Sports 1.0' : cleanBaseName(safeName),
                 'tvgId': tvgId ?? '',
                 'logo': logoUrl ?? '',
-                'group': groupTitle ?? '',
+                'group': isDdSports10 || isAllowedSport
+                    ? 'Sports'
+                    : (groupTitle ?? ''),
               },
             );
           }
@@ -166,24 +219,81 @@ class ChannelsProvider with ChangeNotifier {
       }
     }
 
+    if (!grouped.containsKey('ddsports.in@1.0')) {
+      grouped['ddsports.in@1.0'] = [const MapEntry(1080, ddSports10Url)];
+      meta['ddsports.in@1.0'] = {
+        'name': 'DD Sports 1.0',
+        'tvgId': 'DDSports.in@SD',
+        'logo': '',
+        'group': 'Sports',
+      };
+    }
+    if (!grouped.containsKey('cricketgold.au')) {
+      grouped['cricketgold.au'] = [const MapEntry(1080, cricketGoldUrl)];
+      meta['cricketgold.au'] = {
+        'name': 'Cricket Gold',
+        'tvgId': 'CricketGold.au@SD',
+        'logo': '',
+        'group': 'Sports',
+      };
+    }
+    if (!grouped.containsKey('willowsports.us')) {
+      grouped['willowsports.us'] = [const MapEntry(1080, willowSportsUrl)];
+      meta['willowsports.us'] = {
+        'name': 'Willow Sports',
+        'tvgId': 'WillowSports.us@SD',
+        'logo': '',
+        'group': 'Sports',
+      };
+    }
+    if (!grouped.containsKey('pickleballnow.in')) {
+      grouped['pickleballnow.in'] = [const MapEntry(720, pickleballNowUrl)];
+      meta['pickleballnow.in'] = {
+        'name': 'Pickleball Now',
+        'tvgId': 'PickleballNow.in@SD',
+        'logo': '',
+        'group': 'Sports',
+      };
+    }
+
+    // Validate stream servers in parallel batches and keep only playing channels
+    final uniqueCandidateUrls =
+        grouped.values.expand((list) => list.map((e) => e.value)).toSet().toList();
+    final playableMap = <String, bool>{};
+    final probeClient = http.Client();
+    try {
+      const batchSize = 24;
+      for (var i = 0; i < uniqueCandidateUrls.length; i += batchSize) {
+        final end = (i + batchSize < uniqueCandidateUrls.length)
+            ? i + batchSize
+            : uniqueCandidateUrls.length;
+        final batch = uniqueCandidateUrls.sublist(i, end);
+        await Future.wait(
+          batch.map((url) async {
+            playableMap[url] = await _isStreamPlayable(probeClient, url);
+          }),
+        );
+      }
+    } finally {
+      probeClient.close();
+    }
+
     final counters = Map<String, int>.from(categoryBases);
     final usedNums = <int>{};
     final built = <Channel>[];
 
     for (final entry in grouped.entries) {
+      final liveEntries =
+          entry.value.where((e) => playableMap[e.value] == true).toList();
+      if (liveEntries.isEmpty) continue;
+
       final info = meta[entry.key]!;
       final baseId = info['tvgId']!.split('@').first;
       final cats = channelCats[baseId] ?? [];
       final cat = _mapCategory(cats, info['group'] ?? '', info['name'] ?? '');
-      final sortedStreams = List<MapEntry<int, String>>.from(entry.value)
+      final sortedStreams = List<MapEntry<int, String>>.from(liveEntries)
         ..sort((a, b) => b.key.compareTo(a.key));
-      final maxScore = sortedStreams.first.key;
-      final cutoff = maxScore >= 720 ? 720 : maxScore;
-      final highQualityUrls = sortedStreams
-          .where((e) => e.key >= cutoff)
-          .map((e) => e.value)
-          .toSet()
-          .toList();
+      final orderedUrls = sortedStreams.map((e) => e.value).toSet().toList();
 
       int num = customNumbers[entry.key] ?? counters[cat] ?? 701;
       while (usedNums.contains(num)) {
@@ -202,8 +312,8 @@ class ChannelsProvider with ChangeNotifier {
           logoUrl: info['logo']!.isNotEmpty
               ? info['logo']!
               : 'assets/images/tv-icon.png',
-          streamUrl: highQualityUrls.first,
-          alternateStreams: highQualityUrls,
+          streamUrl: orderedUrls.first,
+          alternateStreams: orderedUrls,
           category: cat,
           isFavourite: favouriteIds.contains(entry.key),
           isLocked: lockedIds.contains(entry.key),
@@ -218,16 +328,75 @@ class ChannelsProvider with ChangeNotifier {
     return built;
   }
 
+  Future<bool> _isStreamPlayable(http.Client client, String url) async {
+    try {
+      final req = http.Request('GET', Uri.parse(url));
+      req.headers['User-Agent'] =
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
+      final res = await client.send(req).timeout(const Duration(seconds: 4));
+      if (res.statusCode < 200 || res.statusCode >= 400) return false;
+      if (url.toLowerCase().contains('.m3u')) {
+        final chunk = await res.stream
+            .take(1)
+            .transform(utf8.decoder)
+            .join()
+            .timeout(const Duration(seconds: 3));
+        return chunk.contains('#EXTM3U');
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   String _mapCategory(List<String> apiCats, String groupTitle, String name) {
-    final joined = '${apiCats.join(' ')} $groupTitle'.toLowerCase();
-    if (joined.contains('sport')) return 'Sports';
-    if (joined.contains('movie')) return 'Movies';
-    if (joined.contains('news') || joined.contains('business')) return 'News';
-    if (joined.contains('music')) return 'Music';
-    if (joined.contains('kids')) return 'Kids';
-    if (joined.contains('relig') || joined.contains('devot')) return 'Devotional';
-    if (joined.contains('doc') || joined.contains('educ')) return 'Documentary';
-    if (joined.contains('entertain') || joined.contains('general')) return 'Entertainment';
+    final joined = '${apiCats.join(' ')} $groupTitle $name'.toLowerCase();
+    if (joined.contains('sport') || joined.contains('espn') || joined.contains('sony six')) {
+      return 'Sports';
+    }
+    if (joined.contains('movie') ||
+        joined.contains('bollywood') ||
+        joined.contains('hollywood') ||
+        joined.contains('filmrise') ||
+        joined.contains('mgm') ||
+        joined.contains('screamfest') ||
+        joined.contains('sony action')) {
+      return 'Movies';
+    }
+    if (joined.contains('news') ||
+        joined.contains('business') ||
+        joined.contains('bbc') ||
+        joined.contains('channel 24') ||
+        joined.contains('jamuna') ||
+        joined.contains('desh tv')) {
+      return 'News';
+    }
+    if (joined.contains('music') || joined.contains('dil se')) return 'Music';
+    if (joined.contains('kids') ||
+        joined.contains('cartoon') ||
+        joined.contains('nick') ||
+        joined.contains('disney') ||
+        joined.contains('duronto')) {
+      return 'Kids';
+    }
+    if (joined.contains('relig') || joined.contains('devot') || joined.contains('peace')) {
+      return 'Devotional';
+    }
+    if (joined.contains('doc') ||
+        joined.contains('educ') ||
+        joined.contains('nasa') ||
+        joined.contains('national geo')) {
+      return 'Documentary';
+    }
+    if (joined.contains('entertain') ||
+        joined.contains('general') ||
+        joined.contains('sony') ||
+        joined.contains('sab') ||
+        joined.contains('warner') ||
+        joined.contains('jalsha') ||
+        joined.contains('5aab')) {
+      return 'Entertainment';
+    }
     return 'Regional';
   }
 

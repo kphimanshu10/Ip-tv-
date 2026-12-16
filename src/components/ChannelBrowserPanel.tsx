@@ -64,6 +64,7 @@ export const ChannelBrowserPanel: React.FC<ChannelBrowserPanelProps> = ({
 }) => {
   const listRef = useRef<HTMLDivElement | null>(null);
   const catListRef = useRef<HTMLDivElement | null>(null);
+  const navModeRef = useRef<'keyboard' | 'pointer'>('keyboard');
   const [focusPane, setFocusPane] = useState<'categories' | 'channels'>('channels');
 
   const allFavouriteIds = useMemo(() => {
@@ -135,6 +136,15 @@ export const ChannelBrowserPanel: React.FC<ChannelBrowserPanelProps> = ({
     );
   }, [channels, selectedCategory, searchQuery, favouriteGroups, recentChannelIds, hiddenCatSet]);
 
+  // Reset scroll to top & highlight when switching categories
+  useEffect(() => {
+    if (!isOpen) return;
+    navModeRef.current = 'keyboard';
+    if (listRef.current) {
+      listRef.current.scrollTop = 0;
+    }
+  }, [isOpen, selectedCategory]);
+
   // Keep a valid highlighted channel whenever filtered list changes
   useEffect(() => {
     if (!isOpen || filteredChannels.length === 0) return;
@@ -146,9 +156,10 @@ export const ChannelBrowserPanel: React.FC<ChannelBrowserPanelProps> = ({
     }
   }, [isOpen, filteredChannels, highlightedChannel, currentChannel, onHighlightChannel]);
 
-  // Scroll highlighted channel or selected category into view for TV D-pad navigation
+  // Scroll highlighted channel or selected category into view ONLY during D-pad/keyboard navigation
   useEffect(() => {
     if (!isOpen || !highlightedChannel || !listRef.current) return;
+    if (navModeRef.current !== 'keyboard') return;
     const el = listRef.current.querySelector(`[data-ch-id="${CSS.escape(highlightedChannel.id)}"]`);
     if (el) {
       el.scrollIntoView({ block: 'nearest' });
@@ -157,6 +168,7 @@ export const ChannelBrowserPanel: React.FC<ChannelBrowserPanelProps> = ({
 
   useEffect(() => {
     if (!isOpen || !catListRef.current) return;
+    if (navModeRef.current !== 'keyboard') return;
     const el = catListRef.current.querySelector(
       `[data-cat-key="${CSS.escape(selectedCategory)}"]`
     );
@@ -175,6 +187,7 @@ export const ChannelBrowserPanel: React.FC<ChannelBrowserPanelProps> = ({
         if (e.key === 'ArrowDown' || e.key === 'Enter') {
           e.preventDefault();
           target.blur();
+          navModeRef.current = 'keyboard';
           setFocusPane('channels');
         }
         return;
@@ -183,14 +196,20 @@ export const ChannelBrowserPanel: React.FC<ChannelBrowserPanelProps> = ({
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         e.stopPropagation();
+        if (target && target.tagName === 'BUTTON') target.blur();
+        navModeRef.current = 'keyboard';
         setFocusPane('categories');
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         e.stopPropagation();
+        if (target && target.tagName === 'BUTTON') target.blur();
+        navModeRef.current = 'keyboard';
         setFocusPane('channels');
       } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
         e.preventDefault();
         e.stopPropagation();
+        if (target && target.tagName === 'BUTTON') target.blur();
+        navModeRef.current = 'keyboard';
         const delta = e.key === 'ArrowUp' ? -1 : 1;
 
         if (focusPane === 'categories') {
@@ -213,6 +232,8 @@ export const ChannelBrowserPanel: React.FC<ChannelBrowserPanelProps> = ({
       } else if (e.key === 'Enter') {
         e.preventDefault();
         e.stopPropagation();
+        if (target && target.tagName === 'BUTTON') target.blur();
+        navModeRef.current = 'keyboard';
         if (focusPane === 'categories') {
           setFocusPane('channels');
         } else if (highlightedChannel) {
@@ -311,11 +332,14 @@ export const ChannelBrowserPanel: React.FC<ChannelBrowserPanelProps> = ({
               const active = selectedCategory === item.key;
               return (
                 <button
+                  type="button"
                   key={item.key}
                   data-cat-key={item.key}
-                  onClick={() => {
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    navModeRef.current = 'pointer';
                     onSelectCategory(item.key);
-                    setFocusPane('categories');
+                    setFocusPane('channels');
                   }}
                   className={`w-full flex items-center justify-between px-4 py-3 rounded-lg text-base transition-colors text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${
                     active
@@ -358,6 +382,7 @@ export const ChannelBrowserPanel: React.FC<ChannelBrowserPanelProps> = ({
             />
             {searchQuery && (
               <button
+                type="button"
                 onClick={() => onSearchChange('')}
                 className="text-xs text-slate-300 hover:text-white px-2.5 py-1 rounded bg-slate-800"
               >
@@ -382,11 +407,24 @@ export const ChannelBrowserPanel: React.FC<ChannelBrowserPanelProps> = ({
                   <div
                     key={ch.id}
                     data-ch-id={ch.id}
-                    onMouseEnter={() => {
-                      setFocusPane('channels');
-                      onHighlightChannel(ch);
+                    onMouseMove={() => {
+                      navModeRef.current = 'pointer';
                     }}
-                    onClick={() => onTuneChannel(ch)}
+                    onMouseEnter={() => {
+                      navModeRef.current = 'pointer';
+                      if (focusPane !== 'channels') setFocusPane('channels');
+                      if (highlightedChannel?.id !== ch.id) onHighlightChannel(ch);
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      navModeRef.current = 'pointer';
+                      onHighlightChannel(ch);
+                      if (currentChannel?.id === ch.id) {
+                        onClose();
+                      } else {
+                        onTuneChannel(ch);
+                      }
+                    }}
                     className={`flex items-center gap-3.5 px-4 py-3 cursor-pointer transition-colors ${
                       isHighlighted && focusPane === 'channels'
                         ? 'bg-cyan-500/25 ring-1 ring-inset ring-cyan-400'

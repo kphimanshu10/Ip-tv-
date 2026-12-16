@@ -23,8 +23,8 @@ cd "$SCRIPT_DIR"
 echo "[1/3] Fetching Flutter packages..."
 flutter pub get
 
-echo "[2/3] Building Universal Android 9+ TV APK (release)..."
-flutter build apk --release
+echo "[2/3] Building compact Universal Android 9+ TV APK (release)..."
+flutter build apk --release --obfuscate --split-debug-info=build/debug-info
 
 OUTPUT_SRC="build/app/outputs/flutter-apk/app-release.apk"
 OUTPUT_DEST="KP-IPTV-android9-tv.apk"

@@ -27,8 +27,8 @@ echo [1/3] Fetching Flutter packages...
 call flutter pub get
 if %ERRORLEVEL% neq 0 exit /b %ERRORLEVEL%
 
-echo [2/3] Building Universal Android 9+ TV APK ^(release^)...
-call flutter build apk --release
+echo [2/3] Building compact Universal Android 9+ TV APK ^(release^)...
+call flutter build apk --release --obfuscate --split-debug-info=build/debug-info
 if %ERRORLEVEL% neq 0 exit /b %ERRORLEVEL%
 
 set "OUTPUT_SRC=build\app\outputs\flutter-apk\app-release.apk"

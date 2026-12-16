@@ -27,10 +27,60 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 const STREAMS_CATALOG_URL =
   'https://raw.githubusercontent.com/kananinirav/Indian-IPTV-App/refs/heads/master/data/streams.csv';
 const HINDI_M3U_URL = 'https://iptv-org.github.io/iptv/languages/hin.m3u';
+const IPTV_ORG_INDEX_M3U_URL = 'https://iptv-org.github.io/iptv/index.m3u';
 const INDIA_COUNTRIES_M3U_URL = 'https://iptv-org.github.io/iptv/countries/in.m3u';
 const API_CHANNELS_URL = 'https://iptv-org.github.io/api/channels.json';
 const API_FEEDS_URL = 'https://iptv-org.github.io/api/feeds.json';
 const API_LOGOS_URL = 'https://iptv-org.github.io/api/logos.json';
+const ABIDR_GIST_M3U_URL =
+  'https://gist.githubusercontent.com/abidr/b1f537c511d1f1df965d7f3ff0f2ec36/raw';
+const DD_SPORTS_1_0_URL =
+  'https://d3qs3d2rkhfqrt.cloudfront.net/out/v1/b17adfe543354fdd8d189b110617cddd/index.m3u8';
+const DD_SPORTS_LOGO_URL =
+  'https://dtil.tmsimg.com/assets/s158255_ld_h15_aa.png?lock=720x540';
+
+const SPORTS_ALLOWLIST_IDS = new Set([
+  'ddsports.in',
+  'cricketgold.au',
+  'willowsports.us',
+  'pickleballnow.in',
+  'starsportskhel.in',
+  'kabaddi24x7.in',
+]);
+
+const EXTRA_SPORTS_CHANNELS: Array<{
+  key: string;
+  tvgId: string;
+  name: string;
+  logo: string;
+  url: string;
+  qualityLabel: string;
+}> = [
+  {
+    key: 'cricketgold.au',
+    tvgId: 'CricketGold.au@SD',
+    name: 'Cricket Gold',
+    logo: 'https://resources.cricket-australia.pulselive.com/cricket-australia/photo/2025/07/25/836eddae-4329-4542-ad17-dcd37e9d951a/Cricket-Gold-1920x1080_noBG.png',
+    url: 'https://streams2.sofast.tv/ptnr-yupptv/title-cricketgold/v1/master/611d79b11b77e2f571934fd80ca1413453772ac7/b2048bb8-1686-4432-aa50-647245383e0c/manifest.m3u8',
+    qualityLabel: '1080p',
+  },
+  {
+    key: 'willowsports.us',
+    tvgId: 'WillowSports.us@SD',
+    name: 'Willow Sports',
+    logo: 'https://provider-static.plex.tv/epg/cms/production/acf3d1d8-c53e-49ca-86e9-0d9410b106b4/Willow_Sports_dark_Background_1500_1000_color.png',
+    url: 'https://d36r8jifhgsk5j.cloudfront.net/Willow_TV.m3u8',
+    qualityLabel: '1080p',
+  },
+  {
+    key: 'pickleballnow.in',
+    tvgId: 'PickleballNow.in@SD',
+    name: 'Pickleball Now',
+    logo: 'https://jiotvimages.cdn.jio.com/dare_images/images/Pickleball_Now.png',
+    url: 'https://distro-timesgroup.vgcdn.net/vglive-sk-843549/playlist.m3u8',
+    qualityLabel: '720p',
+  },
+];
 
 const DEFAULT_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -72,6 +122,7 @@ interface CachedEpg {
 }
 
 let datasetCache: CachedDataset | null = null;
+let datasetBuildPromise: Promise<ChannelsApiResponse> | null = null;
 const probeCache = new Map<string, { result: StreamProbeResult; expiresAt: number }>();
 const epgCache = new Map<string, CachedEpg>();
 
@@ -148,7 +199,8 @@ function parseExtInfAttributes(line: string): {
 
 function cleanChannelDisplayName(rawName: string): string {
   return rawName
-    .replace(/\s*\((?:2160p|1080p|720p|576p|540p|480p|360p|240p|4K|UHD|HD|SD)\)/gi, '')
+    .replace(/^(?:IN|UK|USA):\s*/i, '')
+    .replace(/\s*\((?:2160p|1080p|720p|576p|540p|480p|360p|240p|4K|UHD|HD|SD|VPN|UK Time|US Pacific Time)\)/gi, '')
     .replace(/\s*\[(?:Geo-blocked|Not 24\/7)\]/gi, '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -237,23 +289,29 @@ function mapToDthCategory(
 
   // Fallback inference only when playlist group-title & API categories are completely missing
   const lowerName = channelName.toLowerCase();
-  if (/(news|samachar|khabar|aaj tak|abp|ndtv|tv9|zeenews|bharat)/.test(lowerName)) {
+  if (/(news|samachar|khabar|aaj tak|abp|ndtv|tv9|zeenews|bharat|bbc|channel 24|jamuna|desh tv|nagorik)/.test(lowerName)) {
     return { category: 'News', sourceCategory: sourceCategory || 'News' };
   }
-  if (/(movies|cinema|talkies|goldmines|filmy|b4u)/.test(lowerName)) {
+  if (/(movies|movie|cinema|talkies|goldmines|filmy|b4u movies|bollywood|hollywood|filmrise|mgm|screamfest|sony action|jalsha movie)/.test(lowerName)) {
     return { category: 'Movies', sourceCategory: sourceCategory || 'Movies' };
   }
-  if (/(music|9xm|jalwa|tashan|mastiii|hits|beats)/.test(lowerName)) {
+  if (/(music|9xm|jalwa|tashan|mastiii|hits|beats|b4u music|dil se)/.test(lowerName)) {
     return { category: 'Music', sourceCategory: sourceCategory || 'Music' };
   }
   if (/(aastha|sanskar|satsang|bhakti|sharnam|aadinath|adhyatm|ishwar|ved|peace)/.test(lowerName)) {
     return { category: 'Devotional', sourceCategory: sourceCategory || 'Devotional' };
   }
-  if (/(sports|cricket|star sports|sony ten|dd sports|eurosport)/.test(lowerName)) {
+  if (/(sports|sport|cricket|star sports|sony ten|sony six|dd sports|eurosport|espn)/.test(lowerName)) {
     return { category: 'Sports', sourceCategory: sourceCategory || 'Sports' };
   }
-  if (/(kids|cartoon|sonic|pogo|nick|hungama|chintu|disney)/.test(lowerName)) {
+  if (/(kids|cartoon|sonic|pogo|nick|hungama|chintu|disney|duronto)/.test(lowerName)) {
     return { category: 'Kids', sourceCategory: sourceCategory || 'Kids' };
+  }
+  if (/(nasa|national geographic|discovery|history|science)/.test(lowerName)) {
+    return { category: 'Documentary', sourceCategory: sourceCategory || 'Documentary' };
+  }
+  if (/(sony tv|sony sab|sony crime|sony christmas|warner tv|star jalsha|colour|maasranga|deepto|ntv|etv|ananda|5aab)/.test(lowerName)) {
+    return { category: 'Entertainment', sourceCategory: sourceCategory || 'Entertainment' };
   }
 
   return { category: 'Regional', sourceCategory: sourceCategory || 'Regional' };
@@ -438,10 +496,12 @@ async function buildDataset(
     }
   }
 
-  // Fetch all streams.csv playlists + Hindi playlist + any extra custom playlists
+  // Fetch all streams.csv playlists + Hindi playlist + full iptv-org index.m3u + Abidr Gist + custom playlists
   const playlistJobs: Array<{ name: string; url: string }> = [
     ...sources.map((s) => ({ name: s.name, url: s.streamUrl })),
     { name: 'Hindi Verified', url: HINDI_M3U_URL },
+    { name: 'IPTV-Org Index', url: IPTV_ORG_INDEX_M3U_URL },
+    { name: 'Abidr Gist', url: ABIDR_GIST_M3U_URL },
     ...extraPlaylists.filter((p) => isSafeExternalUrl(p.url) !== null),
   ];
 
@@ -501,6 +561,13 @@ async function buildDataset(
     for (const rawEntry of pl.entries) {
       totalSourceStreams++;
 
+      // Skip permanently expired Akamai token links (e.g. exp=1594424839 from 2020)
+      const expMatch = rawEntry.streamUrl.match(/hdnea=exp=(\d+)/i);
+      if (expMatch && parseInt(expMatch[1], 10) * 1000 < Date.now() - 86400000) {
+        unsupportedCount++;
+        continue;
+      }
+
       // Skip exact duplicate stream URLs across sources unless we want to merge metadata
       const urlKey = rawEntry.streamUrl;
       const countryMeta =
@@ -513,7 +580,17 @@ async function buildDataset(
         groupTitle: rawEntry.groupTitle || countryMeta?.groupTitle || '',
       };
 
-      const [baseChannelId] = entry.tvgId.split('@');
+      // Preserve DD Sports 1.0 as its own dedicated Sports channel rather than merging into DD Sports HD
+      const isDdSports10 = entry.streamUrl === DD_SPORTS_1_0_URL;
+      if (isDdSports10) {
+        entry.name = 'DD Sports 1.0';
+        entry.tvgLogo = entry.tvgLogo || DD_SPORTS_LOGO_URL;
+        entry.groupTitle = 'Sports';
+      }
+
+      const [baseChannelId, feedSuffix] = entry.tvgId.split('@');
+      const normalizedFeedSuffix = (feedSuffix || '').toLowerCase();
+      const isDistinctFeedEdition = ['uk', 'nepal', 'plus2', 'us'].includes(normalizedFeedSuffix);
       const apiChannel = baseChannelId ? channelMap.get(baseChannelId) : undefined;
       const apiFeed = entry.tvgId ? feedMap.get(entry.tvgId) : undefined;
 
@@ -537,7 +614,13 @@ async function buildDataset(
       let verificationStatus: 'verified' | 'unverified' | 'excluded' = 'unverified';
       let reason: VerificationReason = 'unverified';
 
-      if (tvgLangs.some(isHindiLanguageCode)) {
+      const normalizedBaseId = (baseChannelId || '').toLowerCase();
+      const isAllowedSportsChannel = SPORTS_ALLOWLIST_IDS.has(normalizedBaseId);
+
+      if (isDdSports10) {
+        verificationStatus = 'verified';
+        reason = 'feeds_api_hin';
+      } else if (tvgLangs.some(isHindiLanguageCode)) {
         verificationStatus = 'verified';
         reason = 'tvg_language_hin';
       } else if (feedLangs.some(isHindiLanguageCode)) {
@@ -550,6 +633,9 @@ async function buildDataset(
       ) {
         verificationStatus = 'verified';
         reason = 'hin_playlist';
+      } else if (entry.sourceName === 'Abidr Gist' || isAllowedSportsChannel) {
+        verificationStatus = 'verified';
+        reason = 'manual_verified';
       } else if (allKnownLangs.length > 0) {
         // Explicit non-Hindi language metadata (e.g., eng, tam, tel, mar, ben, pan, mal, kan)
         verificationStatus = 'excluded';
@@ -565,27 +651,44 @@ async function buildDataset(
         continue;
       }
 
-      const baseChannelKey = baseChannelId
-        ? baseChannelId.toLowerCase()
+      if (isAllowedSportsChannel && !entry.groupTitle) {
+        entry.groupTitle = 'Sports';
+      }
+
+      const baseChannelKey = isDdSports10
+        ? 'ddsports.in@1.0'
+        : baseChannelId
+        ? isDistinctFeedEdition
+          ? `${baseChannelId.toLowerCase()}@${normalizedFeedSuffix}`
+          : baseChannelId.toLowerCase()
         : `name:${normalizeChannelIdentityName(entry.name)}`;
 
       const qualityInfo = parseQualityScore(entry.rawName, apiFeed?.format, entry.tvgId);
 
-      const candidate: StreamCandidate & { _score: number; _tvgId: string } = {
+      const candidate: StreamCandidate & {
+        _score: number;
+        _tvgId: string;
+        _primarySource: number;
+      } = {
         url: entry.streamUrl,
         userAgent: entry.userAgent,
-        qualityLabel: qualityInfo.label,
-        _score: qualityInfo.score,
+        qualityLabel: isDdSports10 ? '1080p' : qualityInfo.label,
+        _score: isDdSports10 ? 1080 : qualityInfo.score,
         _tvgId: entry.tvgId,
+        _primarySource: entry.sourceName === 'Abidr Gist' ? 0 : 1,
       };
 
       const targetMap = verificationStatus === 'verified' ? verifiedGrouped : unverifiedGrouped;
       // Also merge if same normalized channel name already exists under another ID
       let existingKey = targetMap.has(baseChannelKey) ? baseChannelKey : '';
-      if (!existingKey) {
+      if (!existingKey && !isDdSports10 && !isDistinctFeedEdition) {
         const targetNormName = normalizeChannelIdentityName(entry.name);
         for (const [k, v] of targetMap.entries()) {
-          if (normalizeChannelIdentityName(v.entry.name) === targetNormName) {
+          if (
+            k !== 'ddsports.in@1.0' &&
+            !k.includes('@') &&
+            normalizeChannelIdentityName(v.entry.name) === targetNormName
+          ) {
             existingKey = k;
             break;
           }
@@ -595,16 +698,16 @@ async function buildDataset(
       const existing = existingKey ? targetMap.get(existingKey) : undefined;
       if (existing) {
         const existingCandidates = existing.candidates as Array<
-          StreamCandidate & { _score?: number; _tvgId?: string }
+          StreamCandidate & { _score?: number; _tvgId?: string; _primarySource?: number }
         >;
         if (!existingCandidates.some((c) => c.url === candidate.url)) {
           existingCandidates.push(candidate);
         }
-        // Upgrade metadata to higher-quality feed if this variant has better resolution
+        // Upgrade metadata only from primary sources or higher-quality primary variants
         const bestExistingScore = Math.max(
           ...existingCandidates.map((c) => c._score ?? 0)
         );
-        if (qualityInfo.score >= bestExistingScore) {
+        if (entry.sourceName !== 'Abidr Gist' && qualityInfo.score >= bestExistingScore) {
           if (entry.tvgId) existing.entry.tvgId = entry.tvgId;
           if (entry.tvgLogo) existing.entry.tvgLogo = entry.tvgLogo;
           if (entry.groupTitle) existing.entry.groupTitle = entry.groupTitle;
@@ -623,7 +726,10 @@ async function buildDataset(
         seenStreamUrls.add(urlKey);
         const cleanBaseEntry: ParsedM3uEntry = {
           ...entry,
-          name: entry.name.replace(/\s+\b(HD|SD|4K HDR|4K)\b$/i, '').trim() || entry.name,
+          name:
+            entry.name === 'DD Sports 1.0'
+              ? 'DD Sports 1.0'
+              : entry.name.replace(/\s+\b(HD|SD|4K HDR|4K)\b$/i, '').trim() || entry.name,
         };
         targetMap.set(baseChannelKey, {
           entry: cleanBaseEntry,
@@ -634,6 +740,121 @@ async function buildDataset(
           apiFeed,
         });
       }
+    }
+  }
+
+  // Ensure DD Sports 1.0 & curated live Indian/Cricket sports channels are always present
+  if (!verifiedGrouped.has('ddsports.in@1.0')) {
+    verifiedGrouped.set('ddsports.in@1.0', {
+      entry: {
+        tvgId: 'DDSports.in@SD',
+        tvgLogo: DD_SPORTS_LOGO_URL,
+        tvgChno: null,
+        tvgLanguage: 'hin',
+        groupTitle: 'Sports',
+        name: 'DD Sports 1.0',
+        rawName: 'DD Sports 1.0 (1080p)',
+        streamUrl: DD_SPORTS_1_0_URL,
+        sourceName: 'Indian TV',
+      },
+      candidates: [
+        {
+          url: DD_SPORTS_1_0_URL,
+          qualityLabel: '1080p',
+          _score: 1080,
+          _primarySource: 1,
+        } as StreamCandidate & { _score: number; _primarySource: number },
+      ],
+      reason: 'feeds_api_hin',
+      languages: ['hin'],
+    });
+  }
+
+  for (const sp of EXTRA_SPORTS_CHANNELS) {
+    if (!verifiedGrouped.has(sp.key)) {
+      verifiedGrouped.set(sp.key, {
+        entry: {
+          tvgId: sp.tvgId,
+          tvgLogo: sp.logo,
+          tvgChno: null,
+          tvgLanguage: 'hin',
+          groupTitle: 'Sports',
+          name: sp.name,
+          rawName: `${sp.name} (${sp.qualityLabel})`,
+          streamUrl: sp.url,
+          sourceName: 'Sports',
+        },
+        candidates: [
+          {
+            url: sp.url,
+            qualityLabel: sp.qualityLabel,
+            _score: sp.qualityLabel === '1080p' ? 1080 : 720,
+            _primarySource: 1,
+          } as StreamCandidate & { _score: number; _primarySource: number },
+        ],
+        reason: 'manual_verified',
+        languages: ['hin'],
+      });
+    }
+  }
+
+  // Probe every verified candidate stream concurrently (bounded workers) and remove
+  // any channel whose server is not playing (403, 404, 5xx, timeout, or invalid M3U8).
+  const candidateJobs: Array<{
+    channelId: string;
+    candidate: StreamCandidate & { _score?: number; _tvgId?: string; _primarySource?: number };
+  }> = [];
+
+  for (const [channelId, group] of verifiedGrouped.entries()) {
+    for (const c of group.candidates) {
+      candidateJobs.push({
+        channelId,
+        candidate: c as StreamCandidate & {
+          _score?: number;
+          _tvgId?: string;
+          _primarySource?: number;
+        },
+      });
+    }
+  }
+
+  const probeConcurrency = 36;
+  const probeResults = new Map<string, StreamProbeResult>();
+  let jobCursor = 0;
+
+  await Promise.all(
+    Array.from({ length: Math.min(probeConcurrency, candidateJobs.length || 1) }, async () => {
+      while (jobCursor < candidateJobs.length) {
+        const idx = jobCursor++;
+        const job = candidateJobs[idx];
+        const url = job.candidate.url;
+        if (!probeResults.has(url)) {
+          const result = await probeStream(job.channelId, url, job.candidate.userAgent, false, 4000);
+          probeResults.set(url, result);
+        }
+      }
+    })
+  );
+
+  let removedTempOffline = 0;
+  let removedUnsupported = 0;
+
+  for (const [channelId, group] of Array.from(verifiedGrouped.entries())) {
+    const playableCandidates = group.candidates.filter((c) => {
+      const res = probeResults.get(c.url);
+      return res?.status === 'playable';
+    });
+
+    if (playableCandidates.length === 0) {
+      const firstProbe = probeResults.get(group.candidates[0]?.url || '');
+      if (firstProbe?.status === 'temp_offline') {
+        removedTempOffline++;
+      } else {
+        removedUnsupported++;
+      }
+      verifiedGrouped.delete(channelId);
+    } else {
+      group.candidates = playableCandidates;
     }
   }
 
@@ -657,10 +878,12 @@ async function buildDataset(
         group.entry.name
       );
 
-      // Rank candidates strictly by highest quality first, then HTTPS preference
+      // Rank candidates strictly by primary source reliability & highest quality first, then HTTPS preference
       const scored = (
-        group.candidates as Array<StreamCandidate & { _score?: number }>
+        group.candidates as Array<StreamCandidate & { _score?: number; _primarySource?: number }>
       ).sort((a, b) => {
+        const srcDiff = (b._primarySource ?? 1) - (a._primarySource ?? 1);
+        if (srcDiff !== 0) return srcDiff;
         const scoreDiff = (b._score ?? 500) - (a._score ?? 500);
         if (scoreDiff !== 0) return scoreDiff;
         const aHttps = a.url.startsWith('https://') ? 1 : 0;
@@ -668,23 +891,16 @@ async function buildDataset(
         return bHttps - aHttps;
       });
 
-      // Play ONLY higher quality feeds: discard low-resolution streams (e.g. 360p/480p/576p)
-      // whenever a higher-resolution (720p/1080p/4K) stream is available for the channel.
-      const maxScore = scored[0]?._score ?? 500;
-      const qualityCutoff = maxScore >= 720 ? 720 : maxScore;
-      const highQualityOnly: StreamCandidate[] = scored
-        .filter((c) => (c._score ?? 500) >= qualityCutoff)
-        .map(({ url, userAgent, qualityLabel }) => ({
+      // Play highest quality feed first, while retaining all remaining working backup servers as failover mirrors
+      const orderedStreams: StreamCandidate[] = scored.map(
+        ({ url, userAgent, qualityLabel }) => ({
           url,
           userAgent,
           qualityLabel,
-        }));
+        })
+      );
 
-      const primary = highQualityOnly[0] || {
-        url: scored[0].url,
-        userAgent: scored[0].userAgent,
-        qualityLabel: scored[0].qualityLabel,
-      };
+      const primary = orderedStreams[0];
 
       return {
         id,
@@ -694,7 +910,7 @@ async function buildDataset(
         logoUrl,
         streamUrl: primary.url,
         userAgent: primary.userAgent,
-        alternateStreams: highQualityOnly.length > 0 ? highQualityOnly : [primary],
+        alternateStreams: orderedStreams,
         category,
         sourceCategory,
         sourceName: group.entry.sourceName,
@@ -772,9 +988,9 @@ async function buildDataset(
     (a, b) => a.channelNumber - b.channelNumber
   );
 
-  // Count cached probe statuses
-  let tempOfflineCount = 0;
-  let probeUnsupportedCount = 0;
+  // Count live probe statuses (including removed non-playing channels in stats)
+  let tempOfflineCount = removedTempOffline;
+  let probeUnsupportedCount = removedUnsupported;
   for (const ch of verifiedChannels) {
     const cached = probeCache.get(ch.streamUrl);
     if (cached && cached.expiresAt > Date.now()) {
@@ -809,7 +1025,8 @@ async function probeStream(
   id: string,
   url: string,
   userAgent?: string,
-  force = false
+  force = false,
+  timeoutMs = 5000
 ): Promise<StreamProbeResult> {
   const cached = probeCache.get(url);
   if (!force && cached && cached.expiresAt > Date.now()) {
@@ -840,7 +1057,7 @@ async function probeStream(
           Accept: '*/*',
         },
       },
-      5000
+      timeoutMs
     );
 
     const latencyMs = Date.now() - startedAt;
@@ -1076,17 +1293,36 @@ async function startServer() {
     res.json({ ok: true, timestamp: Date.now() });
   });
 
-  app.get('/api/channels', async (req: Request, res: Response) => {
-    try {
-      const forceRefresh = req.query.refresh === '1';
-      if (!forceRefresh && datasetCache && datasetCache.expiresAt > Date.now()) {
-        return res.json(datasetCache.data);
-      }
-      const data = await buildDataset();
+  const getOrBuildDataset = async (forceRefresh = false): Promise<ChannelsApiResponse> => {
+    if (!forceRefresh && datasetCache && datasetCache.expiresAt > Date.now()) {
+      return datasetCache.data;
+    }
+    if (!forceRefresh && datasetBuildPromise) {
+      return datasetBuildPromise;
+    }
+    const task = buildDataset().then((data) => {
       datasetCache = {
         data,
         expiresAt: Date.now() + CACHE_TTL_MS,
       };
+      return data;
+    });
+    if (!forceRefresh) {
+      datasetBuildPromise = task;
+    }
+    try {
+      return await task;
+    } finally {
+      if (datasetBuildPromise === task) {
+        datasetBuildPromise = null;
+      }
+    }
+  };
+
+  app.get('/api/channels', async (req: Request, res: Response) => {
+    try {
+      const forceRefresh = req.query.refresh === '1';
+      const data = await getOrBuildDataset(forceRefresh);
       res.json(data);
     } catch (err) {
       console.error('Failed to load IPTV dataset:', err);

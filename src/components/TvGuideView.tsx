@@ -38,6 +38,7 @@ export const TvGuideView: React.FC<TvGuideViewProps> = ({
   const [query, setQuery] = useState('');
   const [focusedIndex, setFocusedIndex] = useState(0);
   const rowsRef = useRef<HTMLDivElement | null>(null);
+  const navModeRef = useRef<'keyboard' | 'pointer'>('keyboard');
 
   const lockedSet = useMemo(() => new Set(lockedChannelIds), [lockedChannelIds]);
   const lockedCatSet = useMemo(() => new Set(lockedCategories), [lockedCategories]);
@@ -71,6 +72,7 @@ export const TvGuideView: React.FC<TvGuideViewProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
+    navModeRef.current = 'keyboard';
     const idx = currentChannel
       ? visibleChannels.findIndex((c) => c.id === currentChannel.id)
       : 0;
@@ -78,7 +80,7 @@ export const TvGuideView: React.FC<TvGuideViewProps> = ({
   }, [isOpen, selectedCat]);
 
   useEffect(() => {
-    if (!isOpen || !rowsRef.current) return;
+    if (!isOpen || !rowsRef.current || navModeRef.current !== 'keyboard') return;
     const el = rowsRef.current.querySelector(`[data-guide-idx="${focusedIndex}"]`);
     if (el) el.scrollIntoView({ block: 'nearest' });
   }, [isOpen, focusedIndex]);
@@ -98,18 +100,21 @@ export const TvGuideView: React.FC<TvGuideViewProps> = ({
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         e.stopPropagation();
+        navModeRef.current = 'keyboard';
         if (visibleChannels.length > 0) {
           setFocusedIndex((i) => (i + 1) % visibleChannels.length);
         }
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         e.stopPropagation();
+        navModeRef.current = 'keyboard';
         if (visibleChannels.length > 0) {
           setFocusedIndex((i) => (i - 1 + visibleChannels.length) % visibleChannels.length);
         }
       } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         e.preventDefault();
         e.stopPropagation();
+        navModeRef.current = 'keyboard';
         const delta = e.key === 'ArrowLeft' ? -1 : 1;
         const idx = catTabs.indexOf(selectedCat);
         const next = (idx + delta + catTabs.length) % catTabs.length;
@@ -219,8 +224,18 @@ export const TvGuideView: React.FC<TvGuideViewProps> = ({
             <div
               key={ch.id}
               data-guide-idx={idx}
-              onMouseEnter={() => setFocusedIndex(idx)}
-              onClick={() => onTuneChannel(ch)}
+              onMouseMove={() => {
+                navModeRef.current = 'pointer';
+              }}
+              onMouseEnter={() => {
+                navModeRef.current = 'pointer';
+                setFocusedIndex(idx);
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
+                navModeRef.current = 'pointer';
+                onTuneChannel(ch);
+              }}
               className={`grid grid-cols-1 md:grid-cols-12 gap-4 items-center px-5 py-3.5 cursor-pointer transition-colors ${
                 isFocused
                   ? 'bg-cyan-500/20 ring-1 ring-inset ring-cyan-400'
