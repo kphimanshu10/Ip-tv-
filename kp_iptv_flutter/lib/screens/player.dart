@@ -21,6 +21,12 @@ class PlayerScreen extends StatefulWidget {
 }
 
 class _PlayerScreenState extends State<PlayerScreen> {
+  static const _streamHeaders = <String, String>{
+    'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept': '*/*',
+  };
+
   late Channel _currentChannel;
   final FocusNode _playerFocus = FocusNode();
   VideoPlayerController? _videoController;
@@ -29,20 +35,94 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Timer? _numericTimer;
   bool _showOverlay = true;
   bool _isBuffering = true;
+  bool _isSwitchingServer = false;
+  int _mirrorIndex = 0;
   String? _errorText;
   Timer? _overlayTimer;
   Timer? _tuneDebounceTimer;
+  Timer? _stallWatchdogTimer;
   int _tuneRequestId = 0;
+  Duration _lastPosition = Duration.zero;
+  DateTime _lastProgressAt = DateTime.now();
 
   @override
   void initState() {
     super.initState();
     _currentChannel = widget.channel;
     _revealOverlay();
-    _initPlayer(_currentChannel, ++_tuneRequestId);
+    _initPlayer(_currentChannel, ++_tuneRequestId, mirrorIdx: 0);
   }
 
-  Future<void> _initPlayer(Channel ch, int requestId) async {
+  List<String> _serversFor(Channel ch) {
+    if (ch.alternateStreams.isNotEmpty) return ch.alternateStreams;
+    return [ch.streamUrl];
+  }
+
+  void _attachControllerMonitor(VideoPlayerController vc, int requestId) {
+    _lastPosition = Duration.zero;
+    _lastProgressAt = DateTime.now();
+
+    void onTick() {
+      if (!mounted || requestId != _tuneRequestId) return;
+      final val = vc.value;
+      if (val.hasError) {
+        _handleMirrorFailureOrStall(requestId, 'Stream error encountered');
+        return;
+      }
+      if (val.position != _lastPosition) {
+        _lastPosition = val.position;
+        _lastProgressAt = DateTime.now();
+      }
+      final bufferingNow = val.isBuffering || !val.isInitialized;
+      if (bufferingNow != _isBuffering) {
+        setState(() => _isBuffering = bufferingNow);
+      }
+    }
+
+    vc.addListener(onTick);
+
+    _stallWatchdogTimer?.cancel();
+    _stallWatchdogTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      if (!mounted || requestId != _tuneRequestId) return;
+      final val = vc.value;
+      if (!val.isPlaying && !val.isBuffering) return;
+      final stalledSeconds = DateTime.now().difference(_lastProgressAt).inSeconds;
+      if ((val.isBuffering || val.position == _lastPosition) && stalledSeconds >= 7) {
+        _handleMirrorFailureOrStall(
+          requestId,
+          'Feed stalled — trying faster server',
+        );
+      }
+    });
+  }
+
+  void _handleMirrorFailureOrStall(int requestId, String reason) {
+    if (!mounted || requestId != _tuneRequestId || _isSwitchingServer) return;
+    final servers = _serversFor(_currentChannel);
+    if (_mirrorIndex + 1 < servers.length) {
+      _isSwitchingServer = true;
+      final nextMirror = _mirrorIndex + 1;
+      setState(() {
+        _mirrorIndex = nextMirror;
+        _isBuffering = true;
+        _errorText = reason;
+      });
+      _revealOverlay();
+      _initPlayer(_currentChannel, ++_tuneRequestId, mirrorIdx: nextMirror);
+    } else {
+      _stallWatchdogTimer?.cancel();
+      setState(() {
+        _isBuffering = false;
+        _errorText = 'Stream slow or unavailable. Press ↑/↓ to switch channel.';
+      });
+      _revealOverlay();
+    }
+  }
+
+  Future<void> _initPlayer(Channel ch, int requestId, {int mirrorIdx = 0}) async {
+    _stallWatchdogTimer?.cancel();
+    _isSwitchingServer = false;
+
     final prevChewie = _chewieController;
     final prevVideo = _videoController;
     _chewieController = null;
@@ -54,16 +134,27 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
     if (!mounted || requestId != _tuneRequestId) return;
 
-    final vc = VideoPlayerController.networkUrl(Uri.parse(ch.streamUrl));
+    final servers = _serversFor(ch);
+    final safeMirror = mirrorIdx.clamp(0, servers.length - 1);
+    final url = servers[safeMirror];
+
+    final vc = VideoPlayerController.networkUrl(
+      Uri.parse(url),
+      httpHeaders: _streamHeaders,
+      videoPlayerOptions: VideoPlayerOptions(mixWithOthers: false),
+    );
     _videoController = vc;
+
     try {
-      await vc.initialize();
+      await vc.initialize().timeout(const Duration(seconds: 7));
       if (!mounted || requestId != _tuneRequestId) {
         await vc.dispose();
         return;
       }
 
       WakelockPlus.enable();
+      _attachControllerMonitor(vc, requestId);
+
       _chewieController = ChewieController(
         videoPlayerController: vc,
         autoPlay: true,
@@ -72,30 +163,43 @@ class _PlayerScreenState extends State<PlayerScreen> {
         showControls: false,
       );
       setState(() {
+        _mirrorIndex = safeMirror;
         _isBuffering = false;
         _errorText = null;
       });
     } catch (_) {
-      if (!mounted || requestId != _tuneRequestId) {
-        await vc.dispose();
-        return;
+      await vc.dispose();
+      if (_videoController == vc) _videoController = null;
+      if (!mounted || requestId != _tuneRequestId) return;
+
+      if (safeMirror + 1 < servers.length) {
+        setState(() {
+          _mirrorIndex = safeMirror + 1;
+          _isBuffering = true;
+          _errorText = 'Switching to backup server (${safeMirror + 2}/${servers.length})';
+        });
+        _initPlayer(ch, ++_tuneRequestId, mirrorIdx: safeMirror + 1);
+      } else {
+        setState(() {
+          _isBuffering = false;
+          _errorText = 'Stream temporarily unavailable. Press ↑/↓ to switch.';
+        });
+        _revealOverlay();
       }
-      setState(() {
-        _isBuffering = false;
-        _errorText = 'Stream temporarily unavailable. Press ↑/↓ to switch.';
-      });
-      _revealOverlay();
     }
   }
 
   void _tuneChannelImmediate(Channel nextCh) {
     final reqId = ++_tuneRequestId;
     _tuneDebounceTimer?.cancel();
+    _stallWatchdogTimer?.cancel();
     _overlayTimer?.cancel();
 
     // Update bottom channel OSD synchronously on keypress (0ms lag)
     setState(() {
       _currentChannel = nextCh;
+      _mirrorIndex = 0;
+      _isSwitchingServer = false;
       _showOverlay = true;
       _isBuffering = true;
       _errorText = null;
@@ -107,9 +211,22 @@ class _PlayerScreenState extends State<PlayerScreen> {
     // Brief debounce lets rapid D-pad zaps glide smoothly without piling up network players
     _tuneDebounceTimer = Timer(const Duration(milliseconds: 120), () {
       if (mounted && reqId == _tuneRequestId) {
-        _initPlayer(nextCh, reqId);
+        _initPlayer(nextCh, reqId, mirrorIdx: 0);
       }
     });
+  }
+
+  void _cycleServer(int delta) {
+    final servers = _serversFor(_currentChannel);
+    if (servers.length <= 1) return;
+    final nextMirror = (_mirrorIndex + delta + servers.length) % servers.length;
+    setState(() {
+      _mirrorIndex = nextMirror;
+      _isBuffering = true;
+      _errorText = 'Switching to server ${nextMirror + 1}/${servers.length}';
+    });
+    _revealOverlay();
+    _initPlayer(_currentChannel, ++_tuneRequestId, mirrorIdx: nextMirror);
   }
 
   void _stepChannel(int delta) {
@@ -156,6 +273,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void dispose() {
     _tuneRequestId++;
     _tuneDebounceTimer?.cancel();
+    _stallWatchdogTimer?.cancel();
     _numericTimer?.cancel();
     _overlayTimer?.cancel();
     _playerFocus.dispose();
@@ -167,6 +285,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final serverCount = _serversFor(_currentChannel).length;
+
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
@@ -188,6 +308,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
           } else if (key == LogicalKeyboardKey.arrowDown ||
               key == LogicalKeyboardKey.channelDown) {
             _stepChannel(1);
+          } else if (key == LogicalKeyboardKey.arrowLeft) {
+            _cycleServer(-1);
+          } else if (key == LogicalKeyboardKey.arrowRight) {
+            _cycleServer(1);
           } else if (key == LogicalKeyboardKey.select ||
               key == LogicalKeyboardKey.enter ||
               key == LogicalKeyboardKey.numpadEnter ||
@@ -208,23 +332,39 @@ class _PlayerScreenState extends State<PlayerScreen> {
           backgroundColor: Colors.black,
           body: Stack(
             children: [
-              Center(
-                child: _chewieController != null && !_isBuffering
-                    ? Chewie(controller: _chewieController!)
-                    : Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const CircularProgressIndicator(color: Color(0xFF00D4FF)),
-                          if (_errorText != null) ...[
-                            const SizedBox(height: 16),
-                            Text(
-                              _errorText!,
-                              style: const TextStyle(color: Colors.amberAccent, fontSize: 15),
+              // Keep Chewie mounted while rebuffering so the ExoPlayer surface isn't destroyed
+              if (_chewieController != null)
+                Center(child: Chewie(controller: _chewieController!)),
+              if (_isBuffering || _errorText != null || _chewieController == null)
+                Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (_isBuffering || _chewieController == null)
+                        const CircularProgressIndicator(color: Color(0xFF00D4FF)),
+                      if (_errorText != null) ...[
+                        const SizedBox(height: 16),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xCC081226),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            _errorText!,
+                            style: const TextStyle(
+                              color: Colors.amberAccent,
+                              fontSize: 15,
                             ),
-                          ],
-                        ],
-                      ),
-              ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
               if (_numericBuffer.isNotEmpty)
                 Positioned(
                   top: 32,
@@ -294,7 +434,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                '${_currentChannel.category} · ${_isBuffering ? 'Tuning...' : 'LIVE'} · ↑↓ Switch · 0-9 Tune · OK Guide',
+                                serverCount > 1
+                                    ? '${_currentChannel.category} · ${_isBuffering ? 'Buffering...' : 'LIVE'} · Server ${_mirrorIndex + 1}/$serverCount · ←→ Server · ↑↓ Switch · 0-9 Tune'
+                                    : '${_currentChannel.category} · ${_isBuffering ? 'Buffering...' : 'LIVE'} · ↑↓ Switch · 0-9 Tune · OK Guide',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(color: Colors.white70, fontSize: 13),

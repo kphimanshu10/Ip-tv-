@@ -1013,20 +1013,37 @@ async function buildDataset(
         group.entry.name
       );
 
-      // Rank candidates strictly by primary source reliability & highest quality first, then HTTPS preference
+      // Rank candidates by measured latency, CDN stability, and effective HD quality
+      // so fast CDN mirrors load first and high-buffering origins fall back as mirrors.
+      const getStreamPriority = (c: StreamCandidate & { _score?: number; _primarySource?: number }) => {
+        const probe = probeResults.get(c.url);
+        const latencyMs = probe?.latencyMs ?? 1200;
+        const lowerUrl = c.url.toLowerCase();
+        const isFastCdn =
+          /cloudfront\.net|akamaized\.net|amagi\.tv|sofast\.tv|smartplaytv\.in|vgcdn\.net|fastly\.net|jio\.com|yupptv/.test(
+            lowerUrl
+          );
+        const isHttps = lowerUrl.startsWith('https://');
+        // Reward fast response & CDN; heavily penalize slow >1800ms origin servers
+        const latencyScore =
+          latencyMs <= 450
+            ? 500
+            : latencyMs <= 1000
+              ? 300
+              : latencyMs <= 1600
+                ? 100
+                : -Math.min(1200, Math.round((latencyMs - 1200) * 0.6));
+        const cdnBonus = isFastCdn ? 350 : isHttps ? 120 : 0;
+        const qualityBonus = Math.min(c._score ?? 500, 1080) >= 720 ? 180 : 0;
+        const srcBonus = (c._primarySource ?? 1) * 40;
+        return latencyScore + cdnBonus + qualityBonus + srcBonus;
+      };
+
       const scored = (
         group.candidates as Array<StreamCandidate & { _score?: number; _primarySource?: number }>
-      ).sort((a, b) => {
-        const srcDiff = (b._primarySource ?? 1) - (a._primarySource ?? 1);
-        if (srcDiff !== 0) return srcDiff;
-        const scoreDiff = (b._score ?? 500) - (a._score ?? 500);
-        if (scoreDiff !== 0) return scoreDiff;
-        const aHttps = a.url.startsWith('https://') ? 1 : 0;
-        const bHttps = b.url.startsWith('https://') ? 1 : 0;
-        return bHttps - aHttps;
-      });
+      ).sort((a, b) => getStreamPriority(b) - getStreamPriority(a));
 
-      // Play highest quality feed first, while retaining all remaining working backup servers as failover mirrors
+      // Play fastest low-buffering feed first, retaining all working backup servers as failover mirrors
       const orderedStreams: StreamCandidate[] = scored.map(
         ({ url, userAgent, qualityLabel }) => ({
           url,
@@ -1575,7 +1592,11 @@ async function startServer() {
     }
 
     const controller = new AbortController();
-    req.on('close', () => controller.abort());
+    const connectTimer = setTimeout(() => controller.abort(), 12000);
+    req.on('close', () => {
+      clearTimeout(connectTimer);
+      controller.abort();
+    });
 
     try {
       const upstream = await fetch(parsed.toString(), {
@@ -1586,6 +1607,7 @@ async function startServer() {
         },
         signal: controller.signal,
       });
+      clearTimeout(connectTimer);
 
       if (!upstream.ok) {
         return res.status(upstream.status).send(`Upstream returned ${upstream.status}`);

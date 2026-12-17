@@ -44,27 +44,63 @@ class _HomeState extends State<Home> {
   }
 
   Future<void> _load() async {
-    final data = await _provider.fetchVerifiedHindiChannels();
-    if (!mounted) return;
+    final cached = await _provider.loadCachedChannels();
+    if (mounted && cached.isNotEmpty) {
+      final lastId = _provider.lastWatchedId;
+      final startupIdx = lastId != null
+          ? cached.indexWhere((c) => c.id == lastId)
+          : 0;
+      final resolvedIdx = startupIdx >= 0 ? startupIdx : 0;
 
-    final lastId = _provider.lastWatchedId;
-    final startupIdx = lastId != null
-        ? data.indexWhere((c) => c.id == lastId)
-        : 0;
-    final resolvedIdx = startupIdx >= 0 ? startupIdx : 0;
-
-    setState(() {
-      _channels = data;
-      _focusedChannelIndex = resolvedIdx;
-      _loading = false;
-    });
-
-    if (!_autoLaunched && data.isNotEmpty) {
-      _autoLaunched = true;
-      final startup = data[resolvedIdx];
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _openPlayer(startup);
+      setState(() {
+        _channels = cached;
+        _focusedChannelIndex = resolvedIdx;
+        _loading = false;
       });
+
+      if (!_autoLaunched) {
+        _autoLaunched = true;
+        final startup = cached[resolvedIdx];
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _openPlayer(startup);
+        });
+      }
+    }
+
+    try {
+      final data = await _provider.fetchVerifiedHindiChannels();
+      if (!mounted) return;
+
+      final lastId = _provider.lastWatchedId;
+      final startupIdx = lastId != null
+          ? data.indexWhere((c) => c.id == lastId)
+          : 0;
+      final resolvedIdx = startupIdx >= 0 ? startupIdx : 0;
+
+      setState(() {
+        _channels = data;
+        if (cached.isEmpty) {
+          _focusedChannelIndex = resolvedIdx;
+        } else {
+          _focusedChannelIndex = _focusedChannelIndex.clamp(
+            0,
+            data.isEmpty ? 0 : data.length - 1,
+          );
+        }
+        _loading = false;
+      });
+
+      if (!_autoLaunched && data.isNotEmpty) {
+        _autoLaunched = true;
+        final startup = data[resolvedIdx];
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _openPlayer(startup);
+        });
+      }
+    } catch (_) {
+      if (mounted && _loading) {
+        setState(() => _loading = false);
+      }
     }
   }
 

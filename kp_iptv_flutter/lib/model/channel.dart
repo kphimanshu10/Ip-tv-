@@ -31,6 +31,39 @@ class Channel {
 
   String get formattedNumber => channelNumber.toString().padLeft(3, '0');
 
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'tvgId': tvgId,
+        'channelNumber': channelNumber,
+        'autoChannelNumber': autoChannelNumber,
+        'name': name,
+        'logoUrl': logoUrl,
+        'streamUrl': streamUrl,
+        'alternateStreams': alternateStreams,
+        'category': category,
+        'languages': languages,
+        'isVerifiedHindi': isVerifiedHindi,
+        'isFavourite': isFavourite,
+        'isLocked': isLocked,
+      };
+
+  factory Channel.fromJson(Map<String, dynamic> json) => Channel(
+        id: json['id'] as String? ?? '',
+        tvgId: json['tvgId'] as String? ?? '',
+        channelNumber: (json['channelNumber'] as num?)?.toInt() ?? 101,
+        autoChannelNumber: (json['autoChannelNumber'] as num?)?.toInt() ?? 101,
+        name: json['name'] as String? ?? 'Channel',
+        logoUrl: json['logoUrl'] as String? ?? 'assets/images/tv-icon.png',
+        streamUrl: json['streamUrl'] as String? ?? '',
+        alternateStreams:
+            (json['alternateStreams'] as List<dynamic>? ?? []).cast<String>(),
+        category: json['category'] as String? ?? 'Entertainment',
+        languages: (json['languages'] as List<dynamic>? ?? ['hin']).cast<String>(),
+        isVerifiedHindi: json['isVerifiedHindi'] as bool? ?? true,
+        isFavourite: json['isFavourite'] as bool? ?? false,
+        isLocked: json['isLocked'] as bool? ?? false,
+      );
+
   Channel copyWith({
     int? channelNumber,
     String? category,

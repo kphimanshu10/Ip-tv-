@@ -148,6 +148,9 @@ export const LiveTvPlayer: React.FC<LiveTvPlayerProps> = ({
     setErrorMsg(null);
     setPlaybackState('connecting');
     bufferStartRef.current = Date.now();
+    let stallHandled = false;
+    let lastVideoTime = -1;
+    let lastProgressAt = Date.now();
 
     const rawUrl = activeCandidate.url;
     const isMixedContent =
@@ -192,6 +195,7 @@ export const LiveTvPlayer: React.FC<LiveTvPlayerProps> = ({
     const handlePlaying = () => {
       const bufMs = bufferStartRef.current ? Date.now() - bufferStartRef.current : 0;
       bufferStartRef.current = null;
+      lastProgressAt = Date.now();
       setPlaybackState('playing');
       setErrorMsg(null);
       const res =
@@ -212,8 +216,54 @@ export const LiveTvPlayer: React.FC<LiveTvPlayerProps> = ({
       emitDiag({ playbackState: 'buffering' });
     };
 
+    const handleTimeUpdate = () => {
+      if (video.currentTime !== lastVideoTime) {
+        lastVideoTime = video.currentTime;
+        lastProgressAt = Date.now();
+        bufferStartRef.current = null;
+      }
+    };
+
     video.addEventListener('playing', handlePlaying);
     video.addEventListener('waiting', handleWaiting);
+    video.addEventListener('timeupdate', handleTimeUpdate);
+
+    // Watchdog: if stream stalls > 8s without frame progress, drop bitrate or fail over to faster mirror
+    const stallWatchdog = window.setInterval(() => {
+      if (stallHandled || isPaused || video.paused) return;
+      const stalledMs = Date.now() - lastProgressAt;
+      if (stalledMs < 8000) return;
+
+      const hls = hlsRef.current;
+      if (hls && hls.levels.length > 1 && hls.currentLevel > 0) {
+        // Step down to lowest bitrate temporarily so buffer recovers immediately
+        hls.nextLevel = 0;
+        lastProgressAt = Date.now() - 3500;
+        emitDiag({
+          playbackState: 'buffering',
+          lastError: 'Adapting quality to reduce buffering...',
+        });
+        return;
+      }
+
+      if (!shouldProxy) {
+        stallHandled = true;
+        setUsingProxy(true);
+        return;
+      }
+
+      if (
+        channel.alternateStreams &&
+        mirrorIndex + 1 < channel.alternateStreams.length
+      ) {
+        stallHandled = true;
+        emitDiag({
+          playbackState: 'reconnecting',
+          lastError: `Feed slow — switching to server ${mirrorIndex + 2}/${channel.alternateStreams.length}`,
+        });
+        onSwitchMirror(mirrorIndex + 1);
+      }
+    }, 1500);
 
     const streamType = channel.streamType;
 
@@ -234,6 +284,13 @@ export const LiveTvPlayer: React.FC<LiveTvPlayerProps> = ({
       player.load();
       video.play().catch(() => {});
       player.on(mpegts.Events.ERROR, (errType: string, errDetail: string) => {
+        if (
+          channel.alternateStreams &&
+          mirrorIndex + 1 < channel.alternateStreams.length
+        ) {
+          onSwitchMirror(mirrorIndex + 1);
+          return;
+        }
         const msg = `MPEG-TS error: ${errType} (${errDetail})`;
         setPlaybackState('failed');
         setErrorMsg(msg);
@@ -245,12 +302,23 @@ export const LiveTvPlayer: React.FC<LiveTvPlayerProps> = ({
 
       const hls = new Hls({
         enableWorker: true,
-        lowLatencyMode: true,
-        backBufferLength: 30,
-        maxBufferLength: 20,
-        abrEwmaDefaultEstimate: 8000000,
-        manifestLoadingTimeOut: 12000,
-        fragLoadingTimeOut: 15000,
+        lowLatencyMode: false,
+        capLevelToPlayerSize: true,
+        startLevel: -1,
+        backBufferLength: 20,
+        maxBufferLength: 35,
+        maxMaxBufferLength: 60,
+        maxBufferHole: 0.5,
+        highBufferWatchdogPeriod: 2,
+        nudgeMaxRetry: 5,
+        startFragPrefetch: true,
+        abrEwmaDefaultEstimate: 1500000,
+        manifestLoadingTimeOut: 8000,
+        manifestLoadingMaxRetry: 2,
+        fragLoadingTimeOut: 10000,
+        fragLoadingMaxRetry: 2,
+        liveSyncDurationCount: 3,
+        liveMaxLatencyDurationCount: 8,
       });
       hlsRef.current = hls;
 
@@ -258,20 +326,8 @@ export const LiveTvPlayer: React.FC<LiveTvPlayerProps> = ({
       hls.attachMedia(video);
 
       hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
-        let bestIdx = 0;
-        if (data.levels && data.levels.length > 1) {
-          let bestScore = -1;
-          data.levels.forEach((lvl, idx) => {
-            const score = (lvl.height || 0) * 100000 + (lvl.bitrate || 0);
-            if (score > bestScore) {
-              bestScore = score;
-              bestIdx = idx;
-            }
-          });
-          hls.currentLevel = bestIdx;
-          hls.nextLevel = bestIdx;
-        }
-        const level = data.levels?.[bestIdx] || data.levels?.[0];
+        // Allow Hls.js ABR to adapt smoothly rather than locking maximum bitrate
+        const level = data.levels?.[0];
         const codecs = level?.codecSet || '';
         const [vCodec, aCodec] = codecs.split(',').map((s) => s.trim());
         emitDiag({
@@ -347,18 +403,18 @@ export const LiveTvPlayer: React.FC<LiveTvPlayerProps> = ({
           return;
         }
 
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 2) {
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 1) {
           networkRetries++;
           setPlaybackState('reconnecting');
           emitDiag({
             playbackState: 'reconnecting',
-            lastError: `Network stall (${data.details}) — retrying (${networkRetries}/2)`,
+            lastError: `Network stall (${data.details}) — retrying`,
           });
-          setTimeout(() => hls.startLoad(), 1000 * networkRetries);
+          setTimeout(() => hls.startLoad(), 700);
           return;
         }
 
-        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) {
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 1) {
           mediaRetries++;
           setPlaybackState('reconnecting');
           emitDiag({
@@ -375,7 +431,7 @@ export const LiveTvPlayer: React.FC<LiveTvPlayerProps> = ({
         ) {
           emitDiag({
             playbackState: 'reconnecting',
-            lastError: `Switching to backup HD feed (${mirrorIndex + 2}/${channel.alternateStreams.length})`,
+            lastError: `Switching to backup server (${mirrorIndex + 2}/${channel.alternateStreams.length})`,
           });
           onSwitchMirror(mirrorIndex + 1);
           return;
@@ -398,8 +454,10 @@ export const LiveTvPlayer: React.FC<LiveTvPlayerProps> = ({
     }
 
     return () => {
+      window.clearInterval(stallWatchdog);
       video.removeEventListener('playing', handlePlaying);
       video.removeEventListener('waiting', handleWaiting);
+      video.removeEventListener('timeupdate', handleTimeUpdate);
       cleanup();
     };
   }, [channel?.id, mirrorIndex, retryToken, isLocked, isStandby, usingProxy]);

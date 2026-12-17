@@ -73,6 +73,8 @@ class ChannelsProvider with ChangeNotifier {
   String? lastWatchedId;
   String? previousWatchedId;
 
+  static const _channelCacheKey = 'channels_cache_v8';
+
   Future<void> loadLocalPreferences() async {
     final prefs = await SharedPreferences.getInstance();
     favouriteIds = (prefs.getStringList('fav_ids') ?? []).toSet();
@@ -83,6 +85,36 @@ class ChannelsProvider with ChangeNotifier {
       final decoded = jsonDecode(numJson) as Map<String, dynamic>;
       customNumbers = decoded.map((k, v) => MapEntry(k, v as int));
     }
+  }
+
+  Future<List<Channel>> loadCachedChannels() async {
+    await loadLocalPreferences();
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_channelCacheKey);
+    if (raw == null || raw.isEmpty) return [];
+    try {
+      final decoded = jsonDecode(raw) as List<dynamic>;
+      final restored = decoded
+          .map((item) => Channel.fromJson(item as Map<String, dynamic>))
+          .where((c) => c.streamUrl.isNotEmpty)
+          .toList();
+      if (restored.isNotEmpty) {
+        channels = restored;
+        filteredChannels = List.from(restored);
+        notifyListeners();
+      }
+      return restored;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> _saveCachedChannels(List<Channel> list) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final payload = jsonEncode(list.map((c) => c.toJson()).toList());
+      await prefs.setString(_channelCacheKey, payload);
+    } catch (_) {}
   }
 
   Future<List<StreamSource>> fetchStreamSources() async {
@@ -388,13 +420,13 @@ class ChannelsProvider with ChangeNotifier {
       };
     }
 
-    // Validate stream servers in parallel batches and keep only playing channels
+    // Validate stream servers and measure response latency to rank fast CDNs first
     final uniqueCandidateUrls =
         grouped.values.expand((list) => list.map((e) => e.value)).toSet().toList();
-    final playableMap = <String, bool>{};
+    final latencyMap = <String, int?>{};
     final probeClient = http.Client();
     try {
-      const batchSize = 24;
+      const batchSize = 36;
       for (var i = 0; i < uniqueCandidateUrls.length; i += batchSize) {
         final end = (i + batchSize < uniqueCandidateUrls.length)
             ? i + batchSize
@@ -402,12 +434,38 @@ class ChannelsProvider with ChangeNotifier {
         final batch = uniqueCandidateUrls.sublist(i, end);
         await Future.wait(
           batch.map((url) async {
-            playableMap[url] = await _isStreamPlayable(probeClient, url);
+            latencyMap[url] = await _probeStreamLatencyMs(probeClient, url);
           }),
         );
       }
     } finally {
       probeClient.close();
+    }
+
+    int streamPriority(MapEntry<int, String> candidate) {
+      final url = candidate.value;
+      final lower = url.toLowerCase();
+      final latencyMs = latencyMap[url] ?? 2000;
+      final isFastCdn = lower.contains('cloudfront.net') ||
+          lower.contains('akamaized.net') ||
+          lower.contains('amagi.tv') ||
+          lower.contains('sofast.tv') ||
+          lower.contains('smartplaytv.in') ||
+          lower.contains('vgcdn.net') ||
+          lower.contains('fastly.net') ||
+          lower.contains('jio.com') ||
+          lower.contains('yupptv');
+      final isHttps = lower.startsWith('https://');
+      final latencyScore = latencyMs <= 450
+          ? 500
+          : latencyMs <= 1000
+              ? 300
+              : latencyMs <= 1600
+                  ? 100
+                  : -((latencyMs - 1200) * 0.6).round().clamp(0, 1200);
+      final cdnBonus = isFastCdn ? 350 : (isHttps ? 120 : 0);
+      final qualityBonus = candidate.key >= 720 ? 180 : 0;
+      return latencyScore + cdnBonus + qualityBonus;
     }
 
     final counters = Map<String, int>.from(categoryBases);
@@ -416,7 +474,7 @@ class ChannelsProvider with ChangeNotifier {
 
     for (final entry in grouped.entries) {
       final liveEntries =
-          entry.value.where((e) => playableMap[e.value] == true).toList();
+          entry.value.where((e) => latencyMap[e.value] != null).toList();
       if (liveEntries.isEmpty) continue;
 
       final info = meta[entry.key]!;
@@ -424,7 +482,7 @@ class ChannelsProvider with ChangeNotifier {
       final cats = channelCats[baseId] ?? [];
       final cat = _mapCategory(cats, info['group'] ?? '', info['name'] ?? '');
       final sortedStreams = List<MapEntry<int, String>>.from(liveEntries)
-        ..sort((a, b) => b.key.compareTo(a.key));
+        ..sort((a, b) => streamPriority(b).compareTo(streamPriority(a)));
       final orderedUrls = sortedStreams.map((e) => e.value).toSet().toList();
 
       int num = customNumbers[entry.key] ?? counters[cat] ?? 701;
@@ -456,28 +514,32 @@ class ChannelsProvider with ChangeNotifier {
     built.sort((a, b) => a.channelNumber.compareTo(b.channelNumber));
     channels = built;
     filteredChannels = List.from(built);
+    await _saveCachedChannels(built);
     notifyListeners();
     return built;
   }
 
-  Future<bool> _isStreamPlayable(http.Client client, String url) async {
+  Future<int?> _probeStreamLatencyMs(http.Client client, String url) async {
+    final sw = Stopwatch()..start();
     try {
       final req = http.Request('GET', Uri.parse(url));
       req.headers['User-Agent'] =
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
-      final res = await client.send(req).timeout(const Duration(seconds: 4));
-      if (res.statusCode < 200 || res.statusCode >= 400) return false;
+      req.headers['Accept'] = '*/*';
+      final res = await client.send(req).timeout(const Duration(milliseconds: 3500));
+      if (res.statusCode < 200 || res.statusCode >= 400) return null;
       if (url.toLowerCase().contains('.m3u')) {
         final chunk = await res.stream
             .take(1)
             .transform(utf8.decoder)
             .join()
-            .timeout(const Duration(seconds: 3));
-        return chunk.contains('#EXTM3U');
+            .timeout(const Duration(milliseconds: 2500));
+        if (!chunk.contains('#EXTM3U')) return null;
       }
-      return true;
+      sw.stop();
+      return sw.elapsedMilliseconds;
     } catch (_) {
-      return false;
+      return null;
     }
   }
 
