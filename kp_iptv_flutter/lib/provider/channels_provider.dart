@@ -8,10 +8,29 @@ import '../model/stream_source.dart';
 class ChannelsProvider with ChangeNotifier {
   static const streamsCatalogUrl =
       'https://raw.githubusercontent.com/kananinirav/Indian-IPTV-App/refs/heads/master/data/streams.csv';
+  // SOURCE D – IPTV-org Hindi
   static const hindiM3uUrl =
       'https://iptv-org.github.io/iptv/languages/hin.m3u';
+  // SOURCE E – IPTV-org India
+  static const indiaM3uUrl =
+      'https://iptv-org.github.io/iptv/countries/in.m3u';
   static const iptvOrgIndexM3uUrl =
       'https://iptv-org.github.io/iptv/index.m3u';
+  // SOURCE A – Hindi discovery playlist
+  static const discoverySourceAUrl =
+      'https://raw.githubusercontent.com/wizakorhd/iptv/main/playlist-hindi.m3u';
+  // SOURCE B – Verified India discovery playlist
+  static const discoverySourceBUrl =
+      'https://raw.githubusercontent.com/gnaidu05/iptv/main/playlists/india-active.m3u';
+  // SOURCE C – India HTTP playlist for native Android TV players
+  static const discoverySourceCUrl =
+      'https://raw.githubusercontent.com/gnaidu05/iptv/main/playlists/india-active-http.m3u';
+  // SOURCE F – Popular working Hindi discovery playlist
+  static const discoverySourceFUrl =
+      'https://raw.githubusercontent.com/wizakorhd/iptv/main/playlist-top.m3u';
+  // SOURCE G – Hindi and Punjabi discovery (strictly filtered to verified Hindi only)
+  static const discoverySourceGUrl =
+      'https://raw.githubusercontent.com/deep2772/Hindi_Punjabi-iptv-playlist/refs/heads/main/Hindi_Punjabi_Merged.m3u';
   static const abidrGistUrl =
       'https://gist.githubusercontent.com/abidr/b1f537c511d1f1df965d7f3ff0f2ec36/raw';
   static const ddSports10Url =
@@ -86,48 +105,134 @@ class ChannelsProvider with ChangeNotifier {
     return sources;
   }
 
+  String _cleanBaseName(String rawName) {
+    return rawName
+        .replaceAll(RegExp(r'^(?:IN|UK|USA):\s*', caseSensitive: false), '')
+        .replaceAll(RegExp(r'[ᶠᴴᴰˢᵁ⁴ᴷᴮᴵᵀ]+'), '')
+        .replaceAll(
+            RegExp(
+                r'\s*\((?:2160p|1080p|720p|576p|540p|480p|360p|240p|4K|UHD|FHD|HD|SD|VPN|UK Time|US Pacific Time)\)',
+                caseSensitive: false),
+            '')
+        .replaceAll(RegExp(r'\s*\[(?:Geo-blocked|Not 24\/7)\]', caseSensitive: false), '')
+        .replaceAll(
+            RegExp(r'\s+\b(?:HD|SD|4K HDR|4K|FHD)\b$', caseSensitive: false), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+  }
+
+  String _dedupeKey(String name) {
+    return _cleanBaseName(name)
+        .toLowerCase()
+        .replaceAll(RegExp(r'\b(4k|uhd|hdr|fhd|hd|sd|live)\b'), '')
+        .replaceAll('&', 'and')
+        .replaceAll(RegExp(r'[^a-z0-9]'), '');
+  }
+
   Future<List<Channel>> fetchVerifiedHindiChannels() async {
     await loadLocalPreferences();
     final sources = await fetchStreamSources();
 
+    final playlistEntries = <Map<String, dynamic>>[
+      {'url': hindiM3uUrl, 'discovery': false, 'abidr': false},
+      {'url': indiaM3uUrl, 'discovery': true, 'abidr': false},
+      {'url': iptvOrgIndexM3uUrl, 'discovery': true, 'abidr': false},
+      {'url': discoverySourceAUrl, 'discovery': true, 'abidr': false},
+      {'url': discoverySourceBUrl, 'discovery': true, 'abidr': false},
+      {'url': discoverySourceCUrl, 'discovery': true, 'abidr': false},
+      {'url': discoverySourceFUrl, 'discovery': true, 'abidr': false},
+      {'url': discoverySourceGUrl, 'discovery': true, 'abidr': false},
+      ...sources.map((s) => {'url': s.streamUrl, 'discovery': false, 'abidr': false}),
+      {'url': abidrGistUrl, 'discovery': false, 'abidr': true},
+    ];
+
     final responses = await Future.wait([
       http.get(Uri.parse(apiChannelsUrl)),
       http.get(Uri.parse(apiFeedsUrl)),
-      http.get(Uri.parse(hindiM3uUrl)),
-      http.get(Uri.parse(iptvOrgIndexM3uUrl)),
-      ...sources.map((s) => http.get(Uri.parse(s.streamUrl))),
-      http.get(Uri.parse(abidrGistUrl)),
+      ...playlistEntries.map((p) => http.get(Uri.parse(p['url'] as String)).catchError((_) => http.Response('', 500))),
     ]);
 
     final apiChannels = jsonDecode(responses[0].body) as List<dynamic>;
     final apiFeeds = jsonDecode(responses[1].body) as List<dynamic>;
 
     final channelCats = <String, List<String>>{};
-    for (final c in apiChannels) {
-      channelCats[c['id'] as String] =
-          (c['categories'] as List<dynamic>? ?? []).cast<String>();
+    final channelLangsByBase = <String, Set<String>>{};
+    final feedLangs = <String, List<String>>{};
+
+    for (final f in apiFeeds) {
+      final base = (f['channel'] as String).toLowerCase();
+      final langs = (f['languages'] as List<dynamic>? ?? [])
+          .cast<String>()
+          .map((e) => e.toLowerCase())
+          .toList();
+      feedLangs['${f['channel']}@${f['id']}'] = langs;
+      channelLangsByBase.putIfAbsent(base, () => <String>{}).addAll(langs);
     }
 
-    final feedLangs = <String, List<String>>{};
-    for (final f in apiFeeds) {
-      feedLangs['${f['channel']}@${f['id']}'] =
-          (f['languages'] as List<dynamic>? ?? []).cast<String>();
+    final hinCanonicalByDedupe = <String, String>{};
+    final nonHinDedupeSet = <String>{};
+
+    for (final c in apiChannels) {
+      final id = c['id'] as String;
+      final base = id.toLowerCase();
+      channelCats[id] = (c['categories'] as List<dynamic>? ?? []).cast<String>();
+      final langs = channelLangsByBase[base];
+      if (langs == null || langs.isEmpty) continue;
+      final hasHin = langs.any((l) => l == 'hin' || l == 'hi' || l.contains('hindi'));
+      final hasForeign = langs.any((l) => l != 'hin' && l != 'hi' && !l.contains('hindi'));
+      final names = <String>[
+        c['name'] as String? ?? '',
+        ...((c['alt_names'] as List<dynamic>? ?? []).cast<String>()),
+      ];
+      if (hasHin && (!hasForeign || c['country'] == 'IN')) {
+        for (final n in names) {
+          final dk = _dedupeKey(n);
+          if (dk.isNotEmpty) hinCanonicalByDedupe.putIfAbsent(dk, () => base);
+        }
+        final slugKey = _dedupeKey(base.replaceAll(RegExp(r'\.(in|us|uk|pk|ca|ae)$'), ''));
+        if (slugKey.isNotEmpty) hinCanonicalByDedupe.putIfAbsent(slugKey, () => base);
+      } else if (!hasHin) {
+        for (final n in names) {
+          final dk = _dedupeKey(n);
+          if (dk.isNotEmpty) nonHinDedupeSet.add(dk);
+        }
+      }
     }
 
     final hinLines = responses[2].body.split('\n');
     final hinTvgIds = <String>{};
-    for (final line in hinLines) {
-      final m = RegExp(r'tvg-id="([^"]*)"').firstMatch(line);
-      if (m != null && m.group(1)!.isNotEmpty) hinTvgIds.add(m.group(1)!);
+    final hinUrls = <String>{};
+    String? lastHinName;
+    String? lastHinTvgId;
+    for (final raw in hinLines) {
+      final line = raw.trim();
+      if (line.startsWith('#EXTINF:')) {
+        lastHinName = line.split(',').last.trim();
+        lastHinTvgId = RegExp(r'tvg-id="([^"]*)"').firstMatch(line)?.group(1) ?? '';
+        if (lastHinTvgId.isNotEmpty) hinTvgIds.add(lastHinTvgId);
+      } else if (line.isNotEmpty && !line.startsWith('#')) {
+        hinUrls.add(line);
+        if (lastHinName != null && lastHinTvgId != null && lastHinTvgId.isNotEmpty) {
+          final dk = _dedupeKey(lastHinName);
+          if (dk.isNotEmpty) {
+            hinCanonicalByDedupe.putIfAbsent(dk, () => lastHinTvgId!.split('@').first.toLowerCase());
+          }
+        }
+        lastHinName = null;
+      }
     }
 
     final grouped = <String, List<MapEntry<int, String>>>{};
     final meta = <String, Map<String, String>>{};
+    final regionalExclude = RegExp(
+      r'\b(punjabi|punjab|marathi|gujarati|gujarat|bengali|bangla|tamil|telugu|malayalam|kannada|odia|oriya|assamese|kashmiri|sindhi|konkani|nepali|urdu|arabia|arabic|spanish|portuguese|chinese|russian|english|bhojpuri)\b',
+      caseSensitive: false,
+    );
 
     int qualityScore(String rawName, String? tvgId) {
       final lower = '$rawName ${tvgId ?? ''}'.toLowerCase();
-      if (lower.contains('2160') || lower.contains('4k')) return 2160;
-      if (lower.contains('1080') || lower.contains('@hd')) return 1080;
+      if (lower.contains('2160') || lower.contains('4k') || rawName.contains('⁴ᴷ')) return 2160;
+      if (lower.contains('1080') || lower.contains('@hd') || rawName.contains('ᶠᴴᴰ') || rawName.contains('ᴴᴰ')) return 1080;
       if (lower.contains('720')) return 720;
       if (lower.contains('576')) return 576;
       if (lower.contains('480')) return 480;
@@ -135,23 +240,11 @@ class ChannelsProvider with ChangeNotifier {
       return 500;
     }
 
-    String cleanBaseName(String rawName) {
-      return rawName
-          .replaceAll(RegExp(r'^(?:IN|UK|USA):\s*', caseSensitive: false), '')
-          .replaceAll(
-              RegExp(
-                  r'\s*\((?:2160p|1080p|720p|576p|540p|480p|360p|240p|4K|HD|SD|VPN|UK Time|US Pacific Time)\)',
-                  caseSensitive: false),
-              '')
-          .replaceAll(
-              RegExp(r'\s+\b(?:HD|SD|4K HDR|4K)\b$', caseSensitive: false), '')
-          .trim();
-    }
-
-    final abidrResponseIndex = responses.length - 1;
     for (var i = 2; i < responses.length; i++) {
       if (responses[i].statusCode != 200) continue;
-      final isAbidrGist = i == abidrResponseIndex;
+      final metaCfg = playlistEntries[i - 2];
+      final isDiscovery = metaCfg['discovery'] == true;
+      final isAbidrGist = metaCfg['abidr'] == true;
       final lines = responses[i].body.split('\n');
       String? name;
       String? tvgId;
@@ -181,31 +274,67 @@ class ChannelsProvider with ChangeNotifier {
           final isDistinctEdition =
               suffix == 'uk' || suffix == 'nepal' || suffix == 'plus2' || suffix == 'us';
           final rawBaseId = tvgParts.first.toLowerCase();
-          final baseId = isDdSports10
-              ? 'ddsports.in@1.0'
-              : (tvgId != null && tvgId.isNotEmpty)
-                  ? (isDistinctEdition ? '$rawBaseId@$suffix' : rawBaseId)
-                  : cleanBaseName(safeName).toLowerCase();
-          final langs = feedLangs[tvgId ?? ''] ?? [];
+
+          final dk = _dedupeKey(safeName);
+          final slugDk = rawBaseId.isNotEmpty
+              ? _dedupeKey(rawBaseId.replaceAll(RegExp(r'\.(in|us|uk|pk|ca|ae)$'), ''))
+              : '';
+          final canonicalHin = hinCanonicalByDedupe[dk] ?? hinCanonicalByDedupe[slugDk];
+
+          final exactFeedLangs = feedLangs[tvgId ?? ''] ?? [];
+          final fallbackBaseLangs =
+              rawBaseId.isNotEmpty ? (channelLangsByBase[rawBaseId]?.toList() ?? []) : <String>[];
+          final langs = exactFeedLangs.isNotEmpty ? exactFeedLangs : fallbackBaseLangs;
+
           final isAllowedSport = sportsAllowIds.contains(rawBaseId);
+          final hasRegionalWord = regionalExclude.hasMatch(safeName);
+
           final isHin = isDdSports10 ||
               isAbidrGist ||
               isAllowedSport ||
               langs.contains('hin') ||
               (tvgLang ?? '').toLowerCase().contains('hin') ||
-              hinTvgIds.contains(tvgId ?? '');
+              hinTvgIds.contains(tvgId ?? '') ||
+              hinUrls.contains(line) ||
+              (!isDiscovery && i == 2) ||
+              (langs.isEmpty &&
+                  !hasRegionalWord &&
+                  !nonHinDedupeSet.contains(dk) &&
+                  canonicalHin != null);
 
           if (isHin) {
+            final baseId = isDdSports10
+                ? 'ddsports.in@1.0'
+                : (canonicalHin != null && (!rawBaseId.contains('.')))
+                    ? canonicalHin
+                    : (tvgId != null && tvgId.isNotEmpty && rawBaseId.contains('.'))
+                        ? (isDistinctEdition ? '$rawBaseId@$suffix' : rawBaseId)
+                        : (dk.isNotEmpty ? 'name:$dk' : _cleanBaseName(safeName).toLowerCase());
+
+            // Strict zero-duplicate name merge check
+            String targetKey = baseId;
+            if (!grouped.containsKey(targetKey) && !isDdSports10 && !isDistinctEdition && dk.isNotEmpty) {
+              for (final existingKey in grouped.keys) {
+                if (existingKey != 'ddsports.in@1.0' && !existingKey.contains('@')) {
+                  final existingName = meta[existingKey]?['name'] ?? '';
+                  if (_dedupeKey(existingName) == dk) {
+                    targetKey = existingKey;
+                    break;
+                  }
+                }
+              }
+            }
+
             final score = isDdSports10
                 ? 1080
                 : isAbidrGist
                     ? 400
                     : qualityScore(safeName, tvgId);
-            grouped.putIfAbsent(baseId, () => []).add(MapEntry(score, line));
+            grouped.putIfAbsent(targetKey, () => []).add(MapEntry(score, line));
             meta.putIfAbsent(
-              baseId,
+              targetKey,
               () => {
-                'name': isDdSports10 ? 'DD Sports 1.0' : cleanBaseName(safeName),
+                'name': isDdSports10 ? 'DD Sports 1.0' : _cleanBaseName(safeName),
                 'tvgId': tvgId ?? '',
                 'logo': logoUrl ?? '',
                 'group': isDdSports10 || isAllowedSport
@@ -213,6 +342,9 @@ class ChannelsProvider with ChangeNotifier {
                     : (groupTitle ?? ''),
               },
             );
+            if ((meta[targetKey]!['logo'] ?? '').isEmpty && (logoUrl ?? '').isNotEmpty) {
+              meta[targetKey]!['logo'] = logoUrl!;
+            }
           }
           name = null;
         }
@@ -350,7 +482,11 @@ class ChannelsProvider with ChangeNotifier {
   }
 
   String _mapCategory(List<String> apiCats, String groupTitle, String name) {
-    final joined = '${apiCats.join(' ')} $groupTitle $name'.toLowerCase();
+    final cleanedGroup = groupTitle
+        .replaceAll(RegExp(r'^(?:hindi|english\s*\(india\))\s*-\s*', caseSensitive: false), '')
+        .replaceAll(RegExp(r'\s*\(\d+\)\s*$'), '')
+        .trim();
+    final joined = '${apiCats.join(' ')} $cleanedGroup $name'.toLowerCase();
     if (joined.contains('sport') || joined.contains('espn') || joined.contains('sony six')) {
       return 'Sports';
     }

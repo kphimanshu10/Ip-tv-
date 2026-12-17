@@ -29,6 +29,16 @@ const STREAMS_CATALOG_URL =
 const HINDI_M3U_URL = 'https://iptv-org.github.io/iptv/languages/hin.m3u';
 const IPTV_ORG_INDEX_M3U_URL = 'https://iptv-org.github.io/iptv/index.m3u';
 const INDIA_COUNTRIES_M3U_URL = 'https://iptv-org.github.io/iptv/countries/in.m3u';
+const DISCOVERY_SOURCE_A_HINDI_URL =
+  'https://raw.githubusercontent.com/wizakorhd/iptv/main/playlist-hindi.m3u';
+const DISCOVERY_SOURCE_B_INDIA_ACTIVE_URL =
+  'https://raw.githubusercontent.com/gnaidu05/iptv/main/playlists/india-active.m3u';
+const DISCOVERY_SOURCE_C_INDIA_HTTP_URL =
+  'https://raw.githubusercontent.com/gnaidu05/iptv/main/playlists/india-active-http.m3u';
+const DISCOVERY_SOURCE_F_TOP_HINDI_URL =
+  'https://raw.githubusercontent.com/wizakorhd/iptv/main/playlist-top.m3u';
+const DISCOVERY_SOURCE_G_HINDI_PUNJABI_URL =
+  'https://raw.githubusercontent.com/deep2772/Hindi_Punjabi-iptv-playlist/refs/heads/main/Hindi_Punjabi_Merged.m3u';
 const API_CHANNELS_URL = 'https://iptv-org.github.io/api/channels.json';
 const API_FEEDS_URL = 'https://iptv-org.github.io/api/feeds.json';
 const API_LOGOS_URL = 'https://iptv-org.github.io/api/logos.json';
@@ -200,7 +210,8 @@ function parseExtInfAttributes(line: string): {
 function cleanChannelDisplayName(rawName: string): string {
   return rawName
     .replace(/^(?:IN|UK|USA):\s*/i, '')
-    .replace(/\s*\((?:2160p|1080p|720p|576p|540p|480p|360p|240p|4K|UHD|HD|SD|VPN|UK Time|US Pacific Time)\)/gi, '')
+    .replace(/[ᶠᴴᴰˢᵁ⁴ᴷᴮᴵᵀ]+/g, '')
+    .replace(/\s*\((?:2160p|1080p|720p|576p|540p|480p|360p|240p|4K|UHD|FHD|HD|SD|VPN|UK Time|US Pacific Time)\)/gi, '')
     .replace(/\s*\[(?:Geo-blocked|Not 24\/7)\]/gi, '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -209,9 +220,15 @@ function cleanChannelDisplayName(rawName: string): string {
 function normalizeChannelIdentityName(name: string): string {
   return cleanChannelDisplayName(name)
     .toLowerCase()
-    .replace(/\b(4k|uhd|hdr|fhd|hd|sd)\b/g, '')
+    .replace(/\b(4k|uhd|hdr|fhd|hd|sd|live)\b/g, '')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function normalizeChannelDedupeKey(name: string): string {
+  return normalizeChannelIdentityName(name)
+    .replace(/&/g, 'and')
+    .replace(/[^a-z0-9]/g, '');
 }
 
 function parseQualityScore(
@@ -220,16 +237,16 @@ function parseQualityScore(
   tvgId?: string
 ): { score: number; label: string } {
   const combined = `${rawName} ${feedFormat || ''} ${tvgId || ''}`.toLowerCase();
-  if (/2160|4k|uhd/.test(combined)) return { score: 2160, label: '4K' };
-  if (/1080/.test(combined)) return { score: 1080, label: '1080p' };
+  if (/2160|4k|uhd|⁴ᴷ|ᵁᴴᴰ/.test(combined)) return { score: 2160, label: '4K' };
+  if (/1080|fhd|ᶠᴴᴰ/.test(combined)) return { score: 1080, label: '1080p' };
   if (/720/.test(combined)) return { score: 720, label: '720p' };
-  if (/\bhd\b|@hd/.test(combined)) return { score: 1080, label: 'HD' };
+  if (/\bhd\b|@hd|ᴴᴰ/.test(combined)) return { score: 1080, label: 'HD' };
   if (/576/.test(combined)) return { score: 576, label: '576p' };
   if (/540/.test(combined)) return { score: 540, label: '540p' };
   if (/480/.test(combined)) return { score: 480, label: '480p' };
   if (/360/.test(combined)) return { score: 360, label: '360p' };
   if (/240/.test(combined)) return { score: 240, label: '240p' };
-  if (/\bsd\b|@sd/.test(combined)) return { score: 576, label: 'SD' };
+  if (/\bsd\b|@sd|ˢᴰ/.test(combined)) return { score: 576, label: 'SD' };
   return { score: 500, label: feedFormat || 'Auto' };
 }
 
@@ -246,15 +263,20 @@ function mapToDthCategory(
   sourceName = '',
   channelName = ''
 ): { category: DthCategory; sourceCategory: string } {
+  const cleanedGroupTitle = groupTitle
+    .replace(/^(?:hindi|english\s*\(india\))\s*-\s*/i, '')
+    .replace(/\s*\(\d+\)\s*$/g, '')
+    .trim();
+
   const rawCats = [
     ...apiCategories.map((c) => c.toLowerCase().trim()),
-    ...groupTitle
+    ...cleanedGroupTitle
       .split(/[;,|/]/)
       .map((c) => c.toLowerCase().trim())
       .filter(Boolean),
   ];
 
-  const sourceCategory = apiCategories[0] || groupTitle || sourceName || 'General';
+  const sourceCategory = apiCategories[0] || cleanedGroupTitle || sourceName || 'General';
 
   const hasAny = (keywords: string[]) =>
     rawCats.some((c) => keywords.some((k) => c === k || c.includes(k)));
@@ -476,16 +498,64 @@ async function buildDataset(
     }
   }
 
-  // Track verified Hindi tvg-ids from iptv-org's hin.m3u
+  // Build official Hindi vs Non-Hindi channel indexes from iptv-org API for strict discovery verification
+  const channelLangsByBaseId = new Map<string, Set<string>>();
+  for (const f of apiFeeds) {
+    const base = f.channel.toLowerCase();
+    if (!channelLangsByBaseId.has(base)) channelLangsByBaseId.set(base, new Set());
+    for (const lang of f.languages || []) {
+      channelLangsByBaseId.get(base)!.add(lang.toLowerCase());
+    }
+  }
+
+  const hinCanonicalByDedupe = new Map<string, string>();
+  const nonHinDedupeSet = new Set<string>();
+  for (const ch of apiChannels) {
+    if (ch.is_nsfw || ch.closed) continue;
+    const base = ch.id.toLowerCase();
+    const langs = channelLangsByBaseId.get(base);
+    if (!langs || langs.size === 0) continue;
+
+    const hasHin = Array.from(langs).some(isHindiLanguageCode);
+    const hasEnglishOrForeign = Array.from(langs).some((l) => !isHindiLanguageCode(l));
+    const names = [ch.name, ...(ch.alt_names || [])];
+
+    if (hasHin && (!hasEnglishOrForeign || ch.country === 'IN')) {
+      for (const n of names) {
+        const dk = normalizeChannelDedupeKey(n);
+        if (dk && !hinCanonicalByDedupe.has(dk)) {
+          hinCanonicalByDedupe.set(dk, base);
+        }
+      }
+      const slugKey = normalizeChannelDedupeKey(base.replace(/\.(in|us|uk|pk|ca|ae)$/, ''));
+      if (slugKey && !hinCanonicalByDedupe.has(slugKey)) {
+        hinCanonicalByDedupe.set(slugKey, base);
+      }
+    } else if (!hasHin) {
+      for (const n of names) {
+        const dk = normalizeChannelDedupeKey(n);
+        if (dk) nonHinDedupeSet.add(dk);
+      }
+    }
+  }
+
+  // Track verified Hindi tvg-ids from iptv-org's hin.m3u (Source D)
   const hinPlaylistParsed = parseM3uPlaylist(hinM3uRes, 'Hindi Verified Feed');
   const hinTvgIds = new Set<string>();
   const hinStreamUrls = new Set<string>();
   for (const entry of hinPlaylistParsed.entries) {
-    if (entry.tvgId) hinTvgIds.add(entry.tvgId);
+    if (entry.tvgId) {
+      hinTvgIds.add(entry.tvgId);
+      const dk = normalizeChannelDedupeKey(entry.name);
+      const base = entry.tvgId.split('@')[0].toLowerCase();
+      if (dk && !hinCanonicalByDedupe.has(dk)) {
+        hinCanonicalByDedupe.set(dk, base);
+      }
+    }
     hinStreamUrls.add(entry.streamUrl);
   }
 
-  // Country M3U enriches logos & group-title for entries from streams/in.m3u
+  // Country M3U (Source E) enriches logos & group-title for entries from streams/in.m3u
   const inCountriesParsed = parseM3uPlaylist(inCountriesM3uRes, 'India Directory');
   const countryMetaByUrl = new Map<string, ParsedM3uEntry>();
   const countryMetaByTvgId = new Map<string, ParsedM3uEntry>();
@@ -496,25 +566,46 @@ async function buildDataset(
     }
   }
 
-  // Fetch all streams.csv playlists + Hindi playlist + full iptv-org index.m3u + Abidr Gist + custom playlists
-  const playlistJobs: Array<{ name: string; url: string }> = [
-    ...sources.map((s) => ({ name: s.name, url: s.streamUrl })),
-    { name: 'Hindi Verified', url: HINDI_M3U_URL },
-    { name: 'IPTV-Org Index', url: IPTV_ORG_INDEX_M3U_URL },
-    { name: 'Abidr Gist', url: ABIDR_GIST_M3U_URL },
-    ...extraPlaylists.filter((p) => isSafeExternalUrl(p.url) !== null),
+  // Fetch Indian-IPTV-App streams + Sources A..G + iptv-org index.m3u + Abidr Gist + custom playlists
+  // Sources A, B, C, E, F, G are strictly treated as discovery sources (never auto-approved).
+  const playlistJobs: Array<{ name: string; url: string; isDiscovery: boolean }> = [
+    ...sources.map((s) => ({ name: s.name, url: s.streamUrl, isDiscovery: false })),
+    { name: 'Hindi Verified (Source D)', url: HINDI_M3U_URL, isDiscovery: false },
+    { name: 'India Directory (Source E)', url: INDIA_COUNTRIES_M3U_URL, isDiscovery: true },
+    { name: 'Discovery A (Hindi)', url: DISCOVERY_SOURCE_A_HINDI_URL, isDiscovery: true },
+    { name: 'Discovery B (India Active)', url: DISCOVERY_SOURCE_B_INDIA_ACTIVE_URL, isDiscovery: true },
+    { name: 'Discovery C (India HTTP)', url: DISCOVERY_SOURCE_C_INDIA_HTTP_URL, isDiscovery: true },
+    { name: 'Discovery F (Top Hindi)', url: DISCOVERY_SOURCE_F_TOP_HINDI_URL, isDiscovery: true },
+    { name: 'Discovery G (Hindi/Punjabi)', url: DISCOVERY_SOURCE_G_HINDI_PUNJABI_URL, isDiscovery: true },
+    { name: 'IPTV-Org Index', url: IPTV_ORG_INDEX_M3U_URL, isDiscovery: true },
+    { name: 'Abidr Gist', url: ABIDR_GIST_M3U_URL, isDiscovery: false },
+    ...extraPlaylists
+      .filter((p) => isSafeExternalUrl(p.url) !== null)
+      .map((p) => ({ name: p.name, url: p.url, isDiscovery: true })),
   ];
 
   const fetchedPlaylists = await Promise.all(
     playlistJobs.map(async (job) => {
       try {
         const res = await fetchWithTimeout(job.url, {}, 15000);
-        if (!res.ok) return { name: job.name, entries: [] as ParsedM3uEntry[], epgUrl: '' };
+        if (!res.ok) {
+          return {
+            name: job.name,
+            isDiscovery: job.isDiscovery,
+            entries: [] as ParsedM3uEntry[],
+            epgUrl: '',
+          };
+        }
         const text = await res.text();
         const parsed = parseM3uPlaylist(text, job.name);
-        return { name: job.name, ...parsed };
+        return { name: job.name, isDiscovery: job.isDiscovery, ...parsed };
       } catch {
-        return { name: job.name, entries: [] as ParsedM3uEntry[], epgUrl: '' };
+        return {
+          name: job.name,
+          isDiscovery: job.isDiscovery,
+          entries: [] as ParsedM3uEntry[],
+          epgUrl: '',
+        };
       }
     })
   );
@@ -530,7 +621,10 @@ async function buildDataset(
   let excludedNonHindiCount = 0;
   let unsupportedCount = 0;
 
-  // Deduplicate by stable channel key (tvgId if present, else normalized name + url host)
+  const REGIONAL_EXCLUDE_REGEX =
+    /\b(punjabi|punjab|marathi|gujarati|gujarat|bengali|bangla|tamil|telugu|malayalam|kannada|odia|oriya|assamese|kashmiri|sindhi|konkani|nepali|urdu|arabia|arabic|spanish|portuguese|chinese|russian|english|bhojpuri)\b/i;
+
+  // Deduplicate strictly by canonical channel ID & normalized dedupe key
   const verifiedGrouped = new Map<
     string,
     {
@@ -568,7 +662,6 @@ async function buildDataset(
         continue;
       }
 
-      // Skip exact duplicate stream URLs across sources unless we want to merge metadata
       const urlKey = rawEntry.streamUrl;
       const countryMeta =
         countryMetaByUrl.get(urlKey) ||
@@ -576,6 +669,8 @@ async function buildDataset(
 
       const entry: ParsedM3uEntry = {
         ...rawEntry,
+        // Ignore arbitrary tvg-chno values from discovery playlists so DTH category numbering stays intact
+        tvgChno: pl.isDiscovery ? null : rawEntry.tvgChno,
         tvgLogo: rawEntry.tvgLogo || countryMeta?.tvgLogo || '',
         groupTitle: rawEntry.groupTitle || countryMeta?.groupTitle || '',
       };
@@ -591,7 +686,16 @@ async function buildDataset(
       const [baseChannelId, feedSuffix] = entry.tvgId.split('@');
       const normalizedFeedSuffix = (feedSuffix || '').toLowerCase();
       const isDistinctFeedEdition = ['uk', 'nepal', 'plus2', 'us'].includes(normalizedFeedSuffix);
-      const apiChannel = baseChannelId ? channelMap.get(baseChannelId) : undefined;
+
+      const nameDedupeKey = normalizeChannelDedupeKey(entry.name);
+      const slugDedupeKey = baseChannelId
+        ? normalizeChannelDedupeKey(baseChannelId.replace(/\.(in|us|uk|pk|ca|ae)$/, ''))
+        : '';
+
+      const apiChannelByExact = baseChannelId ? channelMap.get(baseChannelId) : undefined;
+      const canonicalHinId =
+        hinCanonicalByDedupe.get(nameDedupeKey) || hinCanonicalByDedupe.get(slugDedupeKey);
+      const apiChannel = apiChannelByExact;
       const apiFeed = entry.tvgId ? feedMap.get(entry.tvgId) : undefined;
 
       // Exclude NSFW or explicitly closed channels
@@ -600,8 +704,11 @@ async function buildDataset(
         continue;
       }
 
-      // Determine Language Verification strictly (never guessing solely from name)
+      // Determine Language Verification strictly (discovery sources are never auto-approved)
       const feedLangs = (apiFeed?.languages || []).map((l) => l.toLowerCase());
+      const baseIdLangs = baseChannelId
+        ? Array.from(channelLangsByBaseId.get(baseChannelId.toLowerCase()) || [])
+        : [];
       const tvgLangs = entry.tvgLanguage
         ? entry.tvgLanguage
             .split(/[;,/]/)
@@ -609,13 +716,15 @@ async function buildDataset(
             .filter(Boolean)
         : [];
 
-      const allKnownLangs = Array.from(new Set([...feedLangs, ...tvgLangs]));
+      const effectiveFeedLangs = feedLangs.length > 0 ? feedLangs : baseIdLangs;
+      const allKnownLangs = Array.from(new Set([...effectiveFeedLangs, ...tvgLangs]));
 
       let verificationStatus: 'verified' | 'unverified' | 'excluded' = 'unverified';
       let reason: VerificationReason = 'unverified';
 
       const normalizedBaseId = (baseChannelId || '').toLowerCase();
       const isAllowedSportsChannel = SPORTS_ALLOWLIST_IDS.has(normalizedBaseId);
+      const hasExplicitRegionalKeyword = REGIONAL_EXCLUDE_REGEX.test(entry.name);
 
       if (isDdSports10) {
         verificationStatus = 'verified';
@@ -623,13 +732,13 @@ async function buildDataset(
       } else if (tvgLangs.some(isHindiLanguageCode)) {
         verificationStatus = 'verified';
         reason = 'tvg_language_hin';
-      } else if (feedLangs.some(isHindiLanguageCode)) {
+      } else if (effectiveFeedLangs.some(isHindiLanguageCode)) {
         verificationStatus = 'verified';
         reason = 'feeds_api_hin';
       } else if (
         (entry.tvgId && hinTvgIds.has(entry.tvgId)) ||
         hinStreamUrls.has(entry.streamUrl) ||
-        entry.sourceName === 'Hindi Verified'
+        entry.sourceName === 'Hindi Verified (Source D)'
       ) {
         verificationStatus = 'verified';
         reason = 'hin_playlist';
@@ -640,8 +749,16 @@ async function buildDataset(
         // Explicit non-Hindi language metadata (e.g., eng, tam, tel, mar, ben, pan, mal, kan)
         verificationStatus = 'excluded';
         reason = 'non_hindi_excluded';
+      } else if (hasExplicitRegionalKeyword || nonHinDedupeSet.has(nameDedupeKey)) {
+        // Discovery channel matches non-Hindi/Punjabi/regional channel (e.g. News18 Punjab, Gujarat First)
+        verificationStatus = 'excluded';
+        reason = 'non_hindi_excluded';
+      } else if (canonicalHinId) {
+        // Discovery channel with slug/missing @SD tvg-id verified against official iptv-org Hindi catalog
+        verificationStatus = 'verified';
+        reason = 'feeds_api_hin';
       } else {
-        // No language metadata available -> unverified (hidden from TV interface, inspectable in Settings)
+        // Discovery channel with no verified Hindi metadata -> unverified (never auto-approved)
         verificationStatus = 'unverified';
         reason = 'unverified';
       }
@@ -657,10 +774,14 @@ async function buildDataset(
 
       const baseChannelKey = isDdSports10
         ? 'ddsports.in@1.0'
-        : baseChannelId
+        : canonicalHinId && (!baseChannelId || !baseChannelId.includes('.'))
+        ? canonicalHinId
+        : baseChannelId && baseChannelId.includes('.')
         ? isDistinctFeedEdition
           ? `${baseChannelId.toLowerCase()}@${normalizedFeedSuffix}`
           : baseChannelId.toLowerCase()
+        : nameDedupeKey
+        ? `name:${nameDedupeKey}`
         : `name:${normalizeChannelIdentityName(entry.name)}`;
 
       const qualityInfo = parseQualityScore(entry.rawName, apiFeed?.format, entry.tvgId);
@@ -675,19 +796,18 @@ async function buildDataset(
         qualityLabel: isDdSports10 ? '1080p' : qualityInfo.label,
         _score: isDdSports10 ? 1080 : qualityInfo.score,
         _tvgId: entry.tvgId,
-        _primarySource: entry.sourceName === 'Abidr Gist' ? 0 : 1,
+        _primarySource: entry.sourceName === 'Abidr Gist' ? 0 : pl.isDiscovery ? 1 : 2,
       };
 
       const targetMap = verificationStatus === 'verified' ? verifiedGrouped : unverifiedGrouped;
-      // Also merge if same normalized channel name already exists under another ID
+      // Strict zero-duplicate lookup by key OR normalized dedupe key (catches "& TV" vs "&TV", "zee-tv" vs "Zee TV")
       let existingKey = targetMap.has(baseChannelKey) ? baseChannelKey : '';
-      if (!existingKey && !isDdSports10 && !isDistinctFeedEdition) {
-        const targetNormName = normalizeChannelIdentityName(entry.name);
+      if (!existingKey && !isDdSports10 && !isDistinctFeedEdition && nameDedupeKey) {
         for (const [k, v] of targetMap.entries()) {
           if (
             k !== 'ddsports.in@1.0' &&
             !k.includes('@') &&
-            normalizeChannelIdentityName(v.entry.name) === targetNormName
+            normalizeChannelDedupeKey(v.entry.name) === nameDedupeKey
           ) {
             existingKey = k;
             break;
@@ -703,18 +823,32 @@ async function buildDataset(
         if (!existingCandidates.some((c) => c.url === candidate.url)) {
           existingCandidates.push(candidate);
         }
-        // Upgrade metadata only from primary sources or higher-quality primary variants
+        // Upgrade metadata only from non-Abidr / non-discovery primary sources or higher-quality variants
         const bestExistingScore = Math.max(
           ...existingCandidates.map((c) => c._score ?? 0)
         );
-        if (entry.sourceName !== 'Abidr Gist' && qualityInfo.score >= bestExistingScore) {
+        if (
+          entry.sourceName !== 'Abidr Gist' &&
+          !pl.isDiscovery &&
+          qualityInfo.score >= bestExistingScore
+        ) {
           if (entry.tvgId) existing.entry.tvgId = entry.tvgId;
           if (entry.tvgLogo) existing.entry.tvgLogo = entry.tvgLogo;
           if (entry.groupTitle) existing.entry.groupTitle = entry.groupTitle;
           if (apiFeed) existing.apiFeed = apiFeed;
           if (apiChannel) existing.apiChannel = apiChannel;
-          // Keep clean channel name without duplicate SD/HD clutter
-          existing.entry.name = entry.name.replace(/\s+\b(HD|SD|4K HDR|4K)\b$/i, '').trim() || entry.name;
+          existing.entry.name =
+            cleanChannelDisplayName(entry.name)
+              .replace(/\s+\b(HD|SD|4K HDR|4K|FHD)\b$/i, '')
+              .trim() || entry.name;
+        } else {
+          // Fill in missing logo/groupTitle from discovery if primary had none
+          if (!existing.entry.tvgLogo && entry.tvgLogo) {
+            existing.entry.tvgLogo = entry.tvgLogo;
+          }
+          if (!existing.entry.groupTitle && entry.groupTitle) {
+            existing.entry.groupTitle = entry.groupTitle;
+          }
         }
         existing.languages = Array.from(
           new Set([...existing.languages, ...allKnownLangs])
@@ -724,12 +858,13 @@ async function buildDataset(
           continue;
         }
         seenStreamUrls.add(urlKey);
+        const cleaned = cleanChannelDisplayName(entry.name);
         const cleanBaseEntry: ParsedM3uEntry = {
           ...entry,
           name:
             entry.name === 'DD Sports 1.0'
               ? 'DD Sports 1.0'
-              : entry.name.replace(/\s+\b(HD|SD|4K HDR|4K)\b$/i, '').trim() || entry.name,
+              : cleaned.replace(/\s+\b(HD|SD|4K HDR|4K|FHD)\b$/i, '').trim() || cleaned,
         };
         targetMap.set(baseChannelKey, {
           entry: cleanBaseEntry,
