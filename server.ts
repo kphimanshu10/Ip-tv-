@@ -1852,6 +1852,9 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`KP IPTV DTH Server running at http://0.0.0.0:${PORT}`);
+    getOrBuildDataset().catch((err) => {
+      console.warn('Initial dataset warm-up deferred:', err);
+    });
   });
 }
 

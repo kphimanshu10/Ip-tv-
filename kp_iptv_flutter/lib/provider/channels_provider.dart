@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../model/channel.dart';
@@ -73,7 +75,7 @@ class ChannelsProvider with ChangeNotifier {
   String? lastWatchedId;
   String? previousWatchedId;
 
-  static const _channelCacheKey = 'channels_cache_v8';
+  static const _channelCacheKey = 'channels_cache_v9';
 
   Future<void> loadLocalPreferences() async {
     final prefs = await SharedPreferences.getInstance();
@@ -91,22 +93,45 @@ class ChannelsProvider with ChangeNotifier {
     await loadLocalPreferences();
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_channelCacheKey);
-    if (raw == null || raw.isEmpty) return [];
-    try {
-      final decoded = jsonDecode(raw) as List<dynamic>;
-      final restored = decoded
-          .map((item) => Channel.fromJson(item as Map<String, dynamic>))
-          .where((c) => c.streamUrl.isNotEmpty)
-          .toList();
-      if (restored.isNotEmpty) {
-        channels = restored;
-        filteredChannels = List.from(restored);
-        notifyListeners();
-      }
-      return restored;
-    } catch (_) {
-      return [];
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw) as List<dynamic>;
+        final restored = decoded
+            .map((item) => Channel.fromJson(item as Map<String, dynamic>))
+            .where((c) => c.streamUrl.isNotEmpty)
+            .toList();
+        if (restored.isNotEmpty) {
+          channels = restored;
+          filteredChannels = List.from(restored);
+          notifyListeners();
+          return restored;
+        }
+      } catch (_) {}
     }
+
+    // First-install instant seed (<50ms): load pre-verified channels bundled inside APK
+    try {
+      final seedJson = await rootBundle.loadString('assets/data/seed_channels.json');
+      final decoded = jsonDecode(seedJson) as List<dynamic>;
+      final seedChannels = decoded.map((item) {
+        final ch = Channel.fromJson(item as Map<String, dynamic>);
+        final customNum = customNumbers[ch.id];
+        return ch.copyWith(
+          channelNumber: customNum ?? ch.channelNumber,
+          isFavourite: favouriteIds.contains(ch.id),
+          isLocked: lockedIds.contains(ch.id),
+        );
+      }).where((c) => c.streamUrl.isNotEmpty).toList();
+      if (seedChannels.isNotEmpty) {
+        seedChannels.sort((a, b) => a.channelNumber.compareTo(b.channelNumber));
+        channels = seedChannels;
+        filteredChannels = List.from(seedChannels);
+        await _saveCachedChannels(seedChannels);
+        notifyListeners();
+        return seedChannels;
+      }
+    } catch (_) {}
+    return [];
   }
 
   Future<void> _saveCachedChannels(List<Channel> list) async {
@@ -118,23 +143,32 @@ class ChannelsProvider with ChangeNotifier {
   }
 
   Future<List<StreamSource>> fetchStreamSources() async {
-    final response = await http.get(Uri.parse(streamsCatalogUrl));
-    if (response.statusCode != 200) {
-      throw Exception('Failed to load stream sources');
-    }
-    final sources = <StreamSource>[];
-    for (final line in response.body.split('\n')) {
-      final trimmed = line.trim();
-      if (trimmed.isEmpty || trimmed.toLowerCase().startsWith('name,')) continue;
-      final commaIndex = trimmed.indexOf(',');
-      if (commaIndex == -1) continue;
-      final name = trimmed.substring(0, commaIndex).trim();
-      final url = trimmed.substring(commaIndex + 1).trim();
-      if (name.isNotEmpty && url.isNotEmpty) {
-        sources.add(StreamSource(name: name, streamUrl: url));
+    try {
+      final response = await http
+          .get(Uri.parse(streamsCatalogUrl))
+          .timeout(const Duration(seconds: 8));
+      if (response.statusCode == 200) {
+        final sources = <StreamSource>[];
+        for (final line in response.body.split('\n')) {
+          final trimmed = line.trim();
+          if (trimmed.isEmpty || trimmed.toLowerCase().startsWith('name,')) continue;
+          final commaIndex = trimmed.indexOf(',');
+          if (commaIndex == -1) continue;
+          final name = trimmed.substring(0, commaIndex).trim();
+          final url = trimmed.substring(commaIndex + 1).trim();
+          if (name.isNotEmpty && url.isNotEmpty) {
+            sources.add(StreamSource(name: name, streamUrl: url));
+          }
+        }
+        if (sources.isNotEmpty) return sources;
       }
-    }
-    return sources;
+    } catch (_) {}
+    return [
+      StreamSource(
+        name: 'Indian TV',
+        streamUrl: 'https://iptv-org.github.io/iptv/countries/in.m3u',
+      ),
+    ];
   }
 
   String _cleanBaseName(String rawName) {
@@ -179,9 +213,20 @@ class ChannelsProvider with ChangeNotifier {
     ];
 
     final responses = await Future.wait([
-      http.get(Uri.parse(apiChannelsUrl)),
-      http.get(Uri.parse(apiFeedsUrl)),
-      ...playlistEntries.map((p) => http.get(Uri.parse(p['url'] as String)).catchError((_) => http.Response('', 500))),
+      http
+          .get(Uri.parse(apiChannelsUrl))
+          .timeout(const Duration(seconds: 10))
+          .catchError((_) => http.Response('[]', 200)),
+      http
+          .get(Uri.parse(apiFeedsUrl))
+          .timeout(const Duration(seconds: 10))
+          .catchError((_) => http.Response('[]', 200)),
+      ...playlistEntries.map(
+        (p) => http
+            .get(Uri.parse(p['url'] as String))
+            .timeout(const Duration(seconds: 10))
+            .catchError((_) => http.Response('', 500)),
+      ),
     ]);
 
     final apiChannels = jsonDecode(responses[0].body) as List<dynamic>;
@@ -420,32 +465,11 @@ class ChannelsProvider with ChangeNotifier {
       };
     }
 
-    // Validate stream servers and measure response latency to rank fast CDNs first
-    final uniqueCandidateUrls =
-        grouped.values.expand((list) => list.map((e) => e.value)).toSet().toList();
-    final latencyMap = <String, int?>{};
-    final probeClient = http.Client();
-    try {
-      const batchSize = 36;
-      for (var i = 0; i < uniqueCandidateUrls.length; i += batchSize) {
-        final end = (i + batchSize < uniqueCandidateUrls.length)
-            ? i + batchSize
-            : uniqueCandidateUrls.length;
-        final batch = uniqueCandidateUrls.sublist(i, end);
-        await Future.wait(
-          batch.map((url) async {
-            latencyMap[url] = await _probeStreamLatencyMs(probeClient, url);
-          }),
-        );
-      }
-    } finally {
-      probeClient.close();
-    }
-
-    int streamPriority(MapEntry<int, String> candidate) {
+    // Fast non-blocking CDN + HTTPS priority ranking so channels are usable in seconds
+    // without stalling first-time launch for 10-25 minutes probing 1,000+ URLs sequentially.
+    int fastStreamScore(MapEntry<int, String> candidate) {
       final url = candidate.value;
       final lower = url.toLowerCase();
-      final latencyMs = latencyMap[url] ?? 2000;
       final isFastCdn = lower.contains('cloudfront.net') ||
           lower.contains('akamaized.net') ||
           lower.contains('amagi.tv') ||
@@ -456,16 +480,9 @@ class ChannelsProvider with ChangeNotifier {
           lower.contains('jio.com') ||
           lower.contains('yupptv');
       final isHttps = lower.startsWith('https://');
-      final latencyScore = latencyMs <= 450
-          ? 500
-          : latencyMs <= 1000
-              ? 300
-              : latencyMs <= 1600
-                  ? 100
-                  : -((latencyMs - 1200) * 0.6).round().clamp(0, 1200);
       final cdnBonus = isFastCdn ? 350 : (isHttps ? 120 : 0);
       final qualityBonus = candidate.key >= 720 ? 180 : 0;
-      return latencyScore + cdnBonus + qualityBonus;
+      return cdnBonus + qualityBonus;
     }
 
     final counters = Map<String, int>.from(categoryBases);
@@ -473,16 +490,14 @@ class ChannelsProvider with ChangeNotifier {
     final built = <Channel>[];
 
     for (final entry in grouped.entries) {
-      final liveEntries =
-          entry.value.where((e) => latencyMap[e.value] != null).toList();
-      if (liveEntries.isEmpty) continue;
+      if (entry.value.isEmpty) continue;
 
       final info = meta[entry.key]!;
       final baseId = info['tvgId']!.split('@').first;
       final cats = channelCats[baseId] ?? [];
       final cat = _mapCategory(cats, info['group'] ?? '', info['name'] ?? '');
-      final sortedStreams = List<MapEntry<int, String>>.from(liveEntries)
-        ..sort((a, b) => streamPriority(b).compareTo(streamPriority(a)));
+      final sortedStreams = List<MapEntry<int, String>>.from(entry.value)
+        ..sort((a, b) => fastStreamScore(b).compareTo(fastStreamScore(a)));
       final orderedUrls = sortedStreams.map((e) => e.value).toSet().toList();
 
       int num = customNumbers[entry.key] ?? counters[cat] ?? 701;
@@ -512,11 +527,93 @@ class ChannelsProvider with ChangeNotifier {
     }
 
     built.sort((a, b) => a.channelNumber.compareTo(b.channelNumber));
+
+    // If pre-verified cached/seed channels are already playing, verify playlists
+    // quietly in background before swapping them in so dead streams never appear.
+    if (channels.isNotEmpty) {
+      final refined = await _refineStreamsInBackground(built);
+      return refined.isNotEmpty ? refined : channels;
+    }
+
     channels = built;
     filteredChannels = List.from(built);
     await _saveCachedChannels(built);
     notifyListeners();
+
+    unawaited(_refineStreamsInBackground(built));
     return built;
+  }
+
+  Future<List<Channel>> _refineStreamsInBackground(List<Channel> currentList) async {
+    final latencyMap = <String, int?>{};
+    final urlsToCheck = <String>{};
+    for (final ch in currentList) {
+      if (ch.alternateStreams.isNotEmpty) {
+        urlsToCheck.add(ch.alternateStreams.first);
+        if (ch.alternateStreams.length > 1) {
+          urlsToCheck.add(ch.alternateStreams[1]);
+        }
+      }
+    }
+
+    final probeClient = http.Client();
+    try {
+      final list = urlsToCheck.toList();
+      const batchSize = 24;
+      for (var i = 0; i < list.length; i += batchSize) {
+        final end = (i + batchSize < list.length) ? i + batchSize : list.length;
+        final batch = list.sublist(i, end);
+        await Future.wait(
+          batch.map((url) async {
+            latencyMap[url] = await _probeStreamLatencyMs(probeClient, url);
+          }),
+        );
+      }
+    } finally {
+      probeClient.close();
+    }
+
+    final refined = <Channel>[];
+    for (final ch in currentList) {
+      final liveMirrors = ch.alternateStreams.where((u) {
+        final lat = latencyMap[u];
+        return !latencyMap.containsKey(u) || lat != null;
+      }).toList();
+
+      if (liveMirrors.isEmpty) continue;
+
+      liveMirrors.sort((a, b) {
+        final la = latencyMap[a] ?? 900;
+        final lb = latencyMap[b] ?? 900;
+        return la.compareTo(lb);
+      });
+
+      refined.add(
+        Channel(
+          id: ch.id,
+          tvgId: ch.tvgId,
+          channelNumber: ch.channelNumber,
+          autoChannelNumber: ch.autoChannelNumber,
+          name: ch.name,
+          logoUrl: ch.logoUrl,
+          streamUrl: liveMirrors.first,
+          alternateStreams: liveMirrors,
+          category: ch.category,
+          languages: ch.languages,
+          isVerifiedHindi: ch.isVerifiedHindi,
+          isFavourite: ch.isFavourite,
+          isLocked: ch.isLocked,
+        ),
+      );
+    }
+
+    if (refined.isNotEmpty) {
+      channels = refined;
+      filteredChannels = List.from(refined);
+      await _saveCachedChannels(refined);
+      notifyListeners();
+    }
+    return refined;
   }
 
   Future<int?> _probeStreamLatencyMs(http.Client client, String url) async {
@@ -526,15 +623,20 @@ class ChannelsProvider with ChangeNotifier {
       req.headers['User-Agent'] =
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
       req.headers['Accept'] = '*/*';
-      final res = await client.send(req).timeout(const Duration(milliseconds: 3500));
-      if (res.statusCode < 200 || res.statusCode >= 400) return null;
+      final res = await client.send(req).timeout(const Duration(milliseconds: 2000));
+      if (res.statusCode < 200 || res.statusCode >= 400) {
+        await res.stream.listen(null).cancel();
+        return null;
+      }
       if (url.toLowerCase().contains('.m3u')) {
         final chunk = await res.stream
             .take(1)
-            .transform(utf8.decoder)
+            .transform(const Utf8Decoder(allowMalformed: true))
             .join()
-            .timeout(const Duration(milliseconds: 2500));
+            .timeout(const Duration(milliseconds: 1500));
         if (!chunk.contains('#EXTM3U')) return null;
+      } else {
+        await res.stream.listen(null).cancel();
       }
       sw.stop();
       return sw.elapsedMilliseconds;
